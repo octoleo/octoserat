@@ -14,10 +14,9 @@ readonly TEST_FILES=(
 printf 'OctoSerat Bash test suite\n'
 printf 'Bash: %s\n\n' "${BASH_VERSION}"
 
-bash -n \
-    "${ROOT_DIR}/src/octoserat" \
-    "${ROOT_DIR}/octoserat.sh" \
-    "${TEST_DIR}"/*.sh
+for script in "${ROOT_DIR}/src/octoserat" "${ROOT_DIR}/octoserat.sh" "${TEST_DIR}"/*.sh; do
+    bash -n "$script"
+done
 
 for test_file in "${TEST_FILES[@]}"; do
     printf '\n==> %s\n' "$(basename "$test_file")"
