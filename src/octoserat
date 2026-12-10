@@ -94,12 +94,10 @@ usage() {
     cat <<EOF_USAGE
 Usage: octoserat [OPTIONS]
        octoserat configure [OPTIONS]
-       octoserat migrate
 
 Schedule configured systemd user services without primary-service overlap.
 
 Run 'octoserat configure' as the service owner to create or edit the schedule.
-Use 'octoserat migrate' to switch a standalone user installation to the package.
 With an existing configuration, no arguments runs the scheduler in the foreground.
 
 Options:
@@ -1182,11 +1180,10 @@ run_scheduler() {
 main() {
     local check_only=0 cycle_limit=0
 
-    case "${1:-}" in
-        configure|migrate)
-            exec "$OCTOSERAT_PREFIX/lib/octoserat/configure" "$OCTOSERAT_EXECUTABLE" "$@"
-            ;;
-    esac
+    if [[ ${1:-} == configure ]]; then
+        shift
+        exec "$OCTOSERAT_PREFIX/lib/octoserat/configure" "$OCTOSERAT_EXECUTABLE" "$@"
+    fi
     if (($# == 0)) && [[ ! -e "$CONFIG_FILE" ]]; then
         printf "No schedule configured. Run 'octoserat configure' as the user who owns the services.\n" >&2
         return 1

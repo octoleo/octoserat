@@ -40,10 +40,6 @@ APT installs the command at `/usr/bin/octoserat` and makes the user unit
 available. Each account chooses its own schedule and when to start it.
 Installation does not start any managed service.
 
-**Coming from the standalone installer?** Follow
-[the migration steps](#migrate-a-standalone-installation) before using the
-new command. A copy in `~/.local/bin` can take precedence over the APT one.
-
 ## Configure and start your first schedule
 
 Run the following in a login session **as the user who owns the services**.
@@ -106,31 +102,6 @@ if you also want dpkg to clear its residual package configuration. Both
 operations leave each user's schedule, backups and project unit files in place. To erase a personal schedule and its backups,
 the owner can remove `~/.config/octoserat/` after saving anything still needed.
 Keep the APT source and its signing key if you use other OctoLeo packages.
-
-## Migrate a standalone installation
-
-The standalone runtime reported 2.2.0. **3.0.0 is the first APT release**
-and uses the same scheduling declarations and configuration path. Install the APT package, then run these commands once as each account
-that used the former installer.
-
-```bash
-/usr/bin/octoserat migrate
-hash -r
-command -v octoserat
-/usr/bin/octoserat --check
-systemctl --user cat octoserat.service
-```
-
-Using the absolute path for migration bypasses the old command in
-`~/.local/bin`. Migration handles the previous installer’s command and user
-unit, which would otherwise shadow their packaged counterparts. It checks
-the old installed-file manifest and backs up recognized files under
-`~/.local/state/octoserat/legacy-*`. It preserves user enablement and
-restarts a running legacy user unit to load its packaged replacement. Choose
-a suitable break in your schedule before migrating. Review any reported
-mismatch before moving local customizations. Keep your existing
-configuration, backups and project units. **Do not run the old installer's
-`--uninstall` command** to switch to APT, as it deletes user configuration.
 
 ## Use OctoSerat in a project
 
@@ -483,7 +454,6 @@ options.
 | `octoserat configure --reconfigure` | Offer to edit existing declarations by default |
 | `octoserat configure --non-interactive` | Validate and preserve an existing default schedule without opening the wizard |
 | `octoserat configure --config FILE` | Validate a trusted configuration and install it for the current user |
-| `octoserat migrate` | Switch a previous standalone installation to the packaged files |
 | `octoserat --check` | Validate and print the schedule without controlling services |
 | `octoserat --config FILE` | Use a specific schedule for this invocation |
 | `octoserat --once`, `octoserat --cycles COUNT` | Run one or a specified number of primary lifecycles and exit |

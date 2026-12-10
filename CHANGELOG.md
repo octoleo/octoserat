@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.0.1 (2026-12-10)
+
+- Remove the standalone migration command and compatibility wrapper.
+- Preserve user schedules and active services during APT upgrades. Scheduling rules are unchanged.
+
 ## 3.0.0 – first APT package (2026-12-10)
 
 - Release 3.0.0 as the first APT package, following the 2.2.0 standalone runtime.

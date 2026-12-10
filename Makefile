@@ -7,7 +7,7 @@ test:
 	bash tests/run-tests.sh
 
 check:
-	@for file in octoserat.sh src/octoserat lib/octoserat/configure completions/octoserat scripts/*.sh tests/*.sh packaging/debian/{postinst,prerm,postrm}; do bash -n "$$file" || exit; done
+	@for file in src/octoserat lib/octoserat/configure completions/octoserat scripts/*.sh tests/*.sh packaging/debian/{postinst,prerm,postrm}; do bash -n "$$file" || exit; done
 	./src/octoserat --config config/octoserat.conf.example --check
 
 deb:

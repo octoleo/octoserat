@@ -19,12 +19,10 @@ _octoserat()
     esac
 
     if ((COMP_CWORD == 1)); then
-        options+=(configure migrate)
+        options+=(configure)
     fi
     if ((COMP_CWORD > 1)) && [[ $sub == configure ]]; then
         options+=(--config --reconfigure --non-interactive --version --help -h)
-    elif ((COMP_CWORD > 1)) && [[ $sub == migrate ]]; then
-        options+=(--help -h)
     else
         options+=(--config --check --once --cycles --version --help -h)
     fi
