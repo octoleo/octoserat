@@ -1,24 +1,162 @@
 # OctoSerat
 
-OctoSerat is a Bash-only scheduler for **systemd user services**. It manages
-configured services in one exclusive execution slot so that two configured
-primary services are never deliberately active at the same time.
+OctoSerat is a Bash scheduler for **systemd user services**. It gives the
+configured primary services one execution slot. Interval services rotate in
+that slot. A daily, weekly, or monthly fixed-time service can take over the
+slot and return it to the rotation when its window ends.
 
-OctoSerat supports two scheduling models:
+## Install on Ubuntu
 
-1. **Interval services** rotate according to run, preferred-off, and
-   maximum-off durations.
-2. **Fixed-time services** own the slot during daily, weekly, or monthly time
-   windows and temporarily pause interval rotation.
+The [OctoLeo APT repository](https://get.vastdevelopmentmethod.com/octoleo/-/packages)
+publishes the Debian package `octoserat` for these Ubuntu releases.
 
-The project remains shell-native:
+| Ubuntu | APT suite | Component |
+| --- | --- | --- |
+| 24.04 LTS | `noble` | `main` |
+| 26.04 LTS | `resolute` | `main` |
 
-- No Python runtime
-- No TOML parser
-- No third-party packages
-- No root installation
-- No system-level service manager
-- No cron entries or separate systemd timers
+If you already receive OctoVault, OctoShield or another package from this
+OctoLeo feed on this machine, use the existing source. For a new machine,
+follow the [OctoLeo repository setup guide](https://get.vastdevelopmentmethod.com/assets/install.html?owner=octoleo)
+and select the suite for your installed Ubuntu release. Verify the repository
+key's full primary fingerprint against the
+[reviewed fingerprint](https://github.com/octoleo/octoserat/blob/master/.github/vdm-apt-fingerprint),
+`D7AACCAC6EDB97EF1906EB46248D29AAC16BBD7F`, and use the source's
+`Signed-By` keyring. From a trusted source checkout,
+`sudo bash scripts/configure-vdm-apt.sh` performs the same enrollment and
+checks that fingerprint before installing the key. The Bash package is architecture-independent. The tested
+APT installation path uses the Ubuntu amd64 index.
+
+```bash
+sudo apt update
+apt-cache policy octoserat
+sudo apt install octoserat
+octoserat --version
+```
+
+The candidate shown by `apt-cache policy` should come from
+`get.vastdevelopmentmethod.com/api/packages/octoleo/debian` for your suite.
+APT installs the command at `/usr/bin/octoserat` and makes the user unit
+available. Each account chooses its own schedule and when to start it.
+Installation does not start any managed service.
+
+**Coming from the standalone installer?** Follow
+[the migration steps](#migrate-a-standalone-installation) before using the
+new command. A copy in `~/.local/bin` can take precedence over the APT one.
+
+## Configure and start your first schedule
+
+Run the following in a login session **as the user who owns the services**.
+Use `systemctl --user list-unit-files --type=service` to find the exact name of
+your project's unit. If you have no unit yet, the [five-second example](#use-octoserat-in-a-project)
+lets you try the scheduler with a harmless service.
+
+```bash
+octoserat configure
+octoserat --check
+systemctl --user daemon-reload
+systemctl --user enable --now octoserat.service
+systemctl --user status octoserat.service
+```
+
+The wizard asks for an interval or fixed-time schedule, the primary unit, its
+timings and any dependencies. It saves the validated schedule in
+`~/.config/octoserat/octoserat.conf`. Enable only the scheduler. Leave the
+managed primary units disabled and remove competing timers or other triggers
+if OctoSerat should have exclusive control.
+
+| Task | Command |
+| --- | --- |
+| Follow scheduler activity | `journalctl --user -fu octoserat.service` |
+| Edit or add declarations | `octoserat configure` |
+| Validate the current configuration | `octoserat --check` |
+| Apply a manual file edit to a running scheduler | `systemctl --user try-restart octoserat.service` |
+| Stop scheduling now | `systemctl --user stop octoserat.service` |
+| Stop now and disable automatic startup | `systemctl --user disable --now octoserat.service` |
+
+A systemd user manager normally starts at login. If an account should run
+its enabled user units from boot and after logout, run
+`loginctl enable-linger "$USER"`. This changes the account-wide behavior. Your system may require
+administrator authorization.
+
+## Upgrade or uninstall with APT
+
+```bash
+sudo apt update
+sudo apt install --only-upgrade octoserat
+```
+
+Upgrades preserve user schedules and backups. To run the newly installed
+version immediately, choose a suitable point to interrupt that user's current
+cycle and run `systemctl --user try-restart octoserat.service` in that account.
+
+For a permanent uninstall, each account that enabled the scheduler should
+first run the first command below in its own login session. An administrator
+then removes the shared package.
+
+```bash
+systemctl --user disable --now octoserat.service
+sudo apt remove octoserat
+```
+
+APT stops running instances of the packaged user service on removal, subject
+to local service policy. Removing the package alone leaves per-user enablement
+links intact, so a reinstall can reuse them. Use `sudo apt purge octoserat`
+if you also want dpkg to clear its residual package configuration. Both
+operations leave each user's schedule, backups and project unit files in place. To erase a personal schedule and its backups,
+the owner can remove `~/.config/octoserat/` after saving anything still needed.
+Keep the APT source and its signing key if you use other OctoLeo packages.
+
+## Migrate a standalone installation
+
+The standalone runtime reported 2.2.0. **3.0.0 is the first APT release**
+and uses the same scheduling declarations and configuration path. Install the APT package, then run these commands once as each account
+that used the former installer.
+
+```bash
+/usr/bin/octoserat migrate
+hash -r
+command -v octoserat
+/usr/bin/octoserat --check
+systemctl --user cat octoserat.service
+```
+
+Using the absolute path for migration bypasses the old command in
+`~/.local/bin`. Migration handles the previous installer’s command and user
+unit, which would otherwise shadow their packaged counterparts. It checks
+the old installed-file manifest and backs up recognized files under
+`~/.local/state/octoserat/legacy-*`. It preserves user enablement and
+restarts a running legacy user unit to load its packaged replacement. Choose
+a suitable break in your schedule before migrating. Review any reported
+mismatch before moving local customizations. Keep your existing
+configuration, backups and project units. **Do not run the old installer's
+`--uninstall` command** to switch to APT, as it deletes user configuration.
+
+## Use OctoSerat in a project
+
+Ship a normal systemd user unit with your project and document its schedule
+declaration. Users can add it to their existing OctoSerat schedule. Keep a
+single scheduler per account so that all configured primaries share the same
+slot. Do not independently enable project units that OctoSerat will schedule.
+
+The [worked example](examples/project) includes a user unit running
+`/usr/bin/sleep infinity` and an interval declaration that stops it after
+five seconds. From a normal user session on a fresh installation, run one
+cycle without changing the user's saved schedule or enabling either service.
+
+```bash
+demo=/usr/share/doc/octoserat/examples/project
+systemctl --user --runtime link "$demo/octoserat-demo.service"
+systemctl --user daemon-reload
+octoserat --config "$demo/schedule.conf" --check
+octoserat --config "$demo/schedule.conf" --once
+journalctl --user -u octoserat-demo.service -n 10 --no-pager
+```
+
+The foreground command logs the selection, start and stop, then exits.
+The runtime link disappears when the user's runtime directory is removed.
+On an account already running OctoSerat, use only `--check` to inspect the
+example. The scheduler lock prevents starting a second rotation.
 
 ## Core guarantees
 
@@ -42,44 +180,35 @@ including `Requires=`, `Wants=`, `PartOf=`, `BindsTo=`, `ExecStart=`, and
 `ExecStop=`. OctoSerat cannot prevent those native unit relationships from
 starting or stopping additional services.
 
-## Requirements
+## Installed files
 
-- Bash 5 or newer
-- systemd user services
-- GNU `date`
-- `systemctl`
-- `flock`
-- Standard GNU userland tools, including `sha256sum`
+| Purpose | Location |
+| --- | --- |
+| Shared command | `/usr/bin/octoserat` |
+| Packaged systemd user unit | `/usr/lib/systemd/user/octoserat.service` |
+| Documentation and example files | `/usr/share/doc/octoserat/` |
+| User schedule and configuration backups | `~/.config/octoserat/` |
+| Per-user scheduler lock | `~/.local/state/octoserat/daemon.lock` |
 
-The target units must be visible to the owning user:
-
-```bash
-systemctl --user status target.service
-```
-
-## User-space paths
-
-The OctoSerat manager writes only below the current user's home directory:
-
-| Purpose | Path |
-|---|---|
-| Command | `%h/.local/bin/octoserat` |
-| Configuration | `%h/.config/octoserat/octoserat.conf` |
-| User unit | `%h/.config/systemd/user/octoserat.service` |
-| Runtime lock | `%h/.local/state/octoserat/daemon.lock` |
-| Documentation | `%h/.local/share/doc/octoserat/` |
-| Installed-file hashes | `%h/.local/share/doc/octoserat/SHA256SUMS.installed` |
-
-`%h` is systemd's home-directory specifier for the user that owns the user
-service. OctoSerat derives the corresponding runtime paths from `$HOME`.
+The scheduler requires Bash 5 or newer, a systemd user manager, `flock` and
+GNU core utilities. APT resolves the package dependencies.
 
 ## Configuration format
 
-OctoSerat uses a trusted shell configuration instead of TOML. The installed
-file is mode `0600` because sourced shell configuration is executable code.
+OctoSerat sources the configuration as Bash code under the scheduling user's
+identity. Import only trusted files. The wizard installs a private copy with
+mode `0600`. A configuration can mix any number of `octoserat_service` and
+`octoserat_timed_service` declarations, with at least one primary service.
 
-The configuration may contain any mixture of `octoserat_service` and
-`octoserat_timed_service` declarations.
+Run `octoserat configure` to change a schedule. The wizard offers the current
+values as defaults, lets you append new declarations and validates the whole
+configuration before replacing it. Type `-` at the dependency-list prompt to
+remove existing dependencies. Changed configurations are backed up before
+replacement. If a changed schedule is saved while OctoSerat is active, the
+wizard restarts that scheduler. An inactive scheduler stays inactive. To
+import a prepared configuration as the user's default, use
+`octoserat configure --config FILE`. To inspect a file without installing it,
+use `octoserat --config FILE --check`.
 
 ## Interval services
 
@@ -341,223 +470,46 @@ A clearly overloaded interval configuration above 100% is rejected. Fixed-time
 windows are not included in this percentage because they deliberately suspend
 interval guarantees.
 
-## Repository layout
+## Command reference
 
-The repository separates the user-facing manager from the scheduler runtime:
+Read the installed manual with `man octoserat`. With standard Bash
+completion enabled, type `octoserat ` and press Tab twice to see actions and
+options.
 
-```text
-octoserat.sh                     install/update/configure/uninstall manager
-src/octoserat                    scheduler runtime source
-systemd/octoserat.service        systemd user unit
-config/octoserat.conf.example    example configuration
-tests/                           Bash unit and integration tests
-```
+| Command | Effect |
+| --- | --- |
+| `octoserat` | Run the configured schedule in the foreground |
+| `octoserat configure` | Create, edit or extend the current user's schedule |
+| `octoserat configure --reconfigure` | Offer to edit existing declarations by default |
+| `octoserat configure --non-interactive` | Validate and preserve an existing default schedule without opening the wizard |
+| `octoserat configure --config FILE` | Validate a trusted configuration and install it for the current user |
+| `octoserat migrate` | Switch a previous standalone installation to the packaged files |
+| `octoserat --check` | Validate and print the schedule without controlling services |
+| `octoserat --config FILE` | Use a specific schedule for this invocation |
+| `octoserat --once`, `octoserat --cycles COUNT` | Run one or a specified number of primary lifecycles and exit |
+| `octoserat --help`, `octoserat --version` | Show available options or the installed version |
 
-`octoserat.sh` is the only top-level management command. The scheduler source
-is not run directly during normal installation; the manager installs it as:
+## Development and distribution
 
-```text
-%h/.local/bin/octoserat
-```
-
-## Install and update manager
-
-Run the manager as the user that owns the target user services:
-
-```bash
-./octoserat.sh
-```
-
-Do **not** use `sudo`. The manager rejects root and sudo execution so it cannot
-create a scheduler under `/root` or target the wrong systemd user manager.
-
-Every successful manager run performs the following runtime update procedure:
-
-1. Validates the Bash syntax of `src/octoserat` and `octoserat.sh`.
-2. Calculates the SHA-256 hash of the repository runtime.
-3. Compares it with `%h/.local/bin/octoserat`.
-4. Copies changed content to a temporary file in the destination directory.
-5. Verifies the temporary file's SHA-256 hash.
-6. Atomically moves the verified file into the runtime position.
-7. Verifies the installed file's SHA-256 hash again.
-8. Writes `%h/.local/share/doc/octoserat/SHA256SUMS.installed`.
-9. Reloads the systemd user manager.
-
-This update happens even when the existing service configuration is preserved
-without changes. If `octoserat.service` was already active and the runtime,
-unit, or configuration changed, the manager restarts that existing user service
-after the update. If it was inactive, the manager does not start or enable it.
-
-### First installation
-
-On first installation, the wizard asks:
-
-1. Whether the service is interval-based or fixed-time.
-2. The primary user-service name.
-3. The appropriate interval or calendar schedule.
-4. Optional dependencies and their timing.
-5. Whether another service should be added.
-
-The complete generated configuration is validated before any runtime files are
-installed. A first installation does not enable or start OctoSerat.
-
-### Updating or extending an existing configuration
-
-Run the same manager again:
+From a checkout with Bash, Make and the Debian package-building tools:
 
 ```bash
-./octoserat.sh
-```
-
-When an installed configuration exists, the manager follows this sequence:
-
-1. It asks whether the existing services should be changed.
-2. If yes, it walks through every declaration in its current top-to-bottom
-   order. Every current value is displayed as the default; press Enter to keep
-   it unchanged. The service type, unit, interval or calendar schedule,
-   dependencies, and dependency delays may all be changed.
-3. It asks whether more services should be added, even when editing was
-   declined.
-4. It validates the complete resulting configuration.
-5. If configuration content changed, it creates a timestamped backup before
-   installing the new file.
-6. It always verifies and refreshes the installed scheduler runtime.
-
-For an existing dependency list, enter `-` at the dependency prompt to remove
-all dependencies. Leaving the prompt blank keeps the displayed list.
-
-If both editing and adding are declined, the installed configuration is left
-byte-for-byte unchanged while the runtime, user unit, example, documentation,
-and installed-file manifest are checked and updated as needed.
-
-To use the same edit/add workflow with **change existing services** defaulting
-to yes:
-
-```bash
-./octoserat.sh --reconfigure
-```
-
-To install a prepared configuration:
-
-```bash
-./octoserat.sh --config /path/to/octoserat.conf
-```
-
-To update runtime files without prompts while preserving an existing config:
-
-```bash
-./octoserat.sh --non-interactive
-```
-
-### Complete uninstall
-
-To stop and remove OctoSerat completely:
-
-```bash
-./octoserat.sh --uninstall
-```
-
-The manager asks for confirmation and then removes:
-
-- `%h/.local/bin/octoserat`
-- `%h/.config/systemd/user/octoserat.service`
-- OctoSerat's `default.target.wants` symlink
-- `%h/.config/octoserat/`, including config backups
-- `%h/.local/state/octoserat/`
-- `%h/.local/share/doc/octoserat/`
-
-It also runs `systemctl --user disable --now octoserat.service`, resets the unit's
-failed state when present, and reloads the user manager. It does not delete or
-modify any managed primary or dependency unit files.
-
-For non-interactive removal:
-
-```bash
-./octoserat.sh --uninstall --yes
-```
-
-## Validate and operate
-
-Review the installed config:
-
-```bash
-${EDITOR:-nano} "$HOME/.config/octoserat/octoserat.conf"
-```
-
-Validate it:
-
-```bash
-"$HOME/.local/bin/octoserat" \
-    --config "$HOME/.config/octoserat/octoserat.conf" \
-    --check
-```
-
-Enable and start OctoSerat:
-
-```bash
-systemctl --user enable --now octoserat.service
-```
-
-Follow logs:
-
-```bash
-journalctl --user -u octoserat.service -f
-```
-
-Stop it:
-
-```bash
-systemctl --user stop octoserat.service
-```
-
-## Start without an interactive login
-
-A systemd user manager normally starts when the user logs in. To allow the user
-manager to start during boot and remain active without an interactive login:
-
-```bash
-loginctl enable-linger "$USER"
-```
-
-This may require administrator authorization depending on local policy, but
-OctoSerat remains a user service and continues using `systemctl --user`.
-
-## CLI
-
-```text
-Usage: octoserat [OPTIONS]
-
-Options:
-  --config FILE   Use a specific configuration
-  --check         Validate and display the effective schedule
-  --once          Run one primary lifecycle, then exit
-  --cycles COUNT  Run COUNT primary lifecycles, then exit
-  --version       Print the version
-  -h, --help      Show help
-```
-
-`--once` and `--cycles` are mainly useful for controlled testing and diagnosis.
-The systemd unit runs OctoSerat continuously.
-
-## Tests
-
-Run all tests:
-
-```bash
+make check
 make test
+make deb
 ```
 
-Or directly:
+`src/octoserat` implements the scheduler and `systemd/octoserat.service` is
+its user unit. The repository includes Bash regression tests for interval and
+fixed-time scheduling, preemption, dependency order, locking and configuration
+editing. CI also exercises the installed package with a real systemd user
+manager. Packaging changes must preserve the same scheduling rules.
 
-```bash
-bash tests/run-tests.sh
-```
+### Roadmap
 
-The test suite uses fake `systemctl` implementations and does not control real
-services. It covers configuration parsing, interval selection, fixed-time
-calendar calculations, overnight windows, monthly missing dates, preemption,
-dependency order, allow-list protection, manager installation, atomic runtime
-updates, complete uninstall, non-destructive editing, append-only updates,
-user-space paths, process locking, and CLI behavior.
-
-GitHub Actions runs the 91-test suite for every pull request targeting `master`.
+| Platform | Packaging and compatibility work |
+| --- | --- |
+| Ubuntu 24.04 and 26.04 | Build a Debian-format package, test installation and removal on both Ubuntu releases, and publish through the signed OctoLeo APT feed. |
+| Debian | Test supported Debian releases with their systemd and Bash versions, then publish to Debian-specific suites. Do not add an Ubuntu suite to Debian. |
+| Arch Linux and other systemd distributions | Add a native package recipe, use that distribution's user-unit and documentation directories, and run the same scheduler and package lifecycle tests. |
+| Distributions using another init system | Identify an equivalent per-user service manager and its scope, dependency and start/stop behavior before adding a backend. The current runtime requires `systemctl --user`. |

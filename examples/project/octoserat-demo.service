@@ -1,0 +1,6 @@
+[Unit]
+Description=OctoSerat project integration example
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/sleep infinity

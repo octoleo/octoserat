@@ -1,0 +1,36 @@
+# Bash completion for octoserat. Loaded on demand by bash-completion.
+_octoserat()
+{
+    local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}
+    local sub=${COMP_WORDS[1]-} option
+    local -a options=()
+    COMPREPLY=()
+
+    case $prev in
+        --config)
+            if declare -F _filedir >/dev/null; then
+                _filedir
+            else
+                compopt -o filenames 2>/dev/null || :
+                mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+            fi
+            return 0 ;;
+        --cycles) return 0 ;; # The argument is a positive integer.
+    esac
+
+    if ((COMP_CWORD == 1)); then
+        options+=(configure migrate)
+    fi
+    if ((COMP_CWORD > 1)) && [[ $sub == configure ]]; then
+        options+=(--config --reconfigure --non-interactive --version --help -h)
+    elif ((COMP_CWORD > 1)) && [[ $sub == migrate ]]; then
+        options+=(--help -h)
+    else
+        options+=(--config --check --once --cycles --version --help -h)
+    fi
+    for option in "${options[@]}"; do
+        [[ $option == "$cur"* ]] && COMPREPLY+=("$option")
+    done
+    return 0
+}
+complete -F _octoserat octoserat

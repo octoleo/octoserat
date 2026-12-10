@@ -93,7 +93,7 @@ die() {
 usage() {
     cat <<EOF_USAGE
 Usage: octoserat [OPTIONS]
-       octoserat configure [--config FILE | --reconfigure | --non-interactive]
+       octoserat configure [OPTIONS]
        octoserat migrate
 
 Schedule configured systemd user services without primary-service overlap.

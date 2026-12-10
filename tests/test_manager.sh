@@ -18,7 +18,7 @@ if [[ "$*" == "--user is-active --quiet octoserat.service" ]]; then
     [[ "${FAKE_SYSTEMCTL_ACTIVE:-0}" == "1" ]] && exit 0
     exit 3
 fi
-if [[ "$*" == "--user restart octoserat.service" && "${FAKE_RESTART_FAIL:-0}" == 1 ]]; then exit 1; fi
+if [[ "$*" == "--user try-restart octoserat.service" && "${FAKE_RESTART_FAIL:-0}" == 1 ]]; then exit 1; fi
 
 exit 0
 EOF_FAKE
@@ -390,6 +390,16 @@ test_sudo_execution_is_rejected() {
     assert_contains "$output" 'do not run this manager as root'
 }
 
+test_eof_cancels_wizard_without_writing_config() {
+    local home_dir output status=0
+    home_dir=$(mktemp -d)
+    trap 'rm -rf "$home_dir"' RETURN
+    output=$(printf '1\n' | HOME="$home_dir" timeout 3 "$ROOT_DIR/src/octoserat" configure 2>&1) || status=$?
+    assert_eq 1 "$status"
+    assert_contains "$output" 'input ended'
+    [[ ! -e "$home_dir/.config/octoserat/octoserat.conf" ]] || fail "partial schedule saved"
+}
+
 test_active_service_reloads_only_changed_configuration() {
     local home_dir supplied
     home_dir="$(mktemp -d)"
@@ -451,7 +461,7 @@ test_legacy_migration_preserves_enabled_state_and_config() {
     cmp "$tmp/original.conf" "$home_dir/.config/octoserat/octoserat.conf"
     [[ ! -e "$home_dir/.local/bin/octoserat" && ! -e "$home_dir/.config/systemd/user/octoserat.service" ]] || fail "legacy files still shadow package"
     assert_eq "$prefix/lib/systemd/user/octoserat.service" "$(readlink -f "$home_dir/.config/systemd/user/default.target.wants/octoserat.service")"
-    assert_contains "$(cat "$home_dir/systemctl.log")" '--user restart octoserat.service'
+    assert_contains "$(cat "$home_dir/systemctl.log")" '--user try-restart octoserat.service'
     assert_eq 2 "$(find "$home_dir/.local/state/octoserat" -type f | wc -l)"
     assert_contains "$(run_migrate "$home_dir" "$prefix")" 'No legacy'
 }
@@ -508,6 +518,7 @@ run_test "noninteractive without config fails" test_noninteractive_without_confi
 run_test "user unit paths and target" test_user_unit_uses_home_specifier_and_user_target
 run_test "sudo configuration rejected" test_sudo_execution_is_rejected
 
+run_test "incomplete wizard input cancels without saving" test_eof_cancels_wizard_without_writing_config
 run_test "active scheduler reloads only a changed schedule" test_active_service_reloads_only_changed_configuration
 run_test "unchanged and invalid imports preserve configuration" test_unchanged_and_invalid_import_preserve_existing_schedule
 run_test "legacy migration preserves enabled state and config" test_legacy_migration_preserves_enabled_state_and_config

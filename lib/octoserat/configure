@@ -118,15 +118,19 @@ trim() {
     printf '%s\n' "$value"
 }
 
+read_answer() {
+    read -r -p "$1" "$2" || fail "input ended before configuration was complete; no schedule was saved"
+}
+
 prompt_required() {
     local prompt="$1" default_value="${2:-}" value=""
 
     while [[ -z "$value" ]]; do
         if [[ -n "$default_value" ]]; then
-            read -r -p "$prompt [$default_value]: " value
+            read_answer "$prompt [$default_value]: " value
             value="${value:-$default_value}"
         else
-            read -r -p "$prompt" value
+            read_answer "$prompt" value
         fi
         value="$(trim "$value")"
     done
@@ -139,10 +143,10 @@ prompt_duration() {
 
     while true; do
         if [[ -n "$default_value" ]]; then
-            read -r -p "$prompt [$default_value]: " value
+            read_answer "$prompt [$default_value]: " value
             value="${value:-$default_value}"
         else
-            read -r -p "$prompt: " value
+            read_answer "$prompt: " value
         fi
 
         if seconds="$(parse_duration "$value")"; then
@@ -162,10 +166,10 @@ prompt_time() {
 
     while true; do
         if [[ -n "$default_value" ]]; then
-            read -r -p "$prompt [$default_value]: " value
+            read_answer "$prompt [$default_value]: " value
             value="${value:-$default_value}"
         else
-            read -r -p "$prompt (HH:MM): " value
+            read_answer "$prompt (HH:MM): " value
         fi
         value="$(trim "$value")"
         if validate_time_of_day "$value"; then
@@ -181,7 +185,7 @@ prompt_yes_no() {
     [[ "$default_answer" == "y" ]] && suffix='[Y/n]'
 
     while true; do
-        read -r -p "$prompt $suffix: " answer
+        read_answer "$prompt $suffix: " answer
         answer="${answer:-$default_answer}"
         case "${answer,,}" in
             y|yes) return 0 ;;
@@ -199,7 +203,7 @@ prompt_service_type() {
         printf '\nService type:\n' >&2
         printf '  1) Interval rotation (run/off/repeat)\n' >&2
         printf '  2) Fixed time (daily, weekly, or monthly window)\n' >&2
-        read -r -p "Choose service type [$default_number]: " answer
+        read_answer "Choose service type [$default_number]: " answer
         answer="${answer:-$default_number}"
         case "${answer,,}" in
             1|interval|repeat|repeatable) printf 'interval\n'; return 0 ;;
@@ -222,7 +226,7 @@ prompt_schedule_type() {
         printf '  1) Every day\n' >&2
         printf '  2) One day every week\n' >&2
         printf '  3) One date every month\n' >&2
-        read -r -p "Choose recurrence [$default_number]: " answer
+        read_answer "Choose recurrence [$default_number]: " answer
         answer="${answer:-$default_number}"
         case "${answer,,}" in
             1|daily|day) printf 'daily\n'; return 0 ;;
@@ -237,10 +241,10 @@ prompt_weekday() {
     local default_value="${1:-}" value normalized
     while true; do
         if [[ -n "$default_value" ]]; then
-            read -r -p "Day of week [$default_value]: " value
+            read_answer "Day of week [$default_value]: " value
             value="${value:-$default_value}"
         else
-            read -r -p 'Day of week (for example Friday): ' value
+            read_answer 'Day of week (for example Friday): ' value
         fi
         if normalized="$(normalize_weekday "$(trim "$value")")"; then
             printf '%s\n' "$normalized"
@@ -254,10 +258,10 @@ prompt_month_day() {
     local default_value="${1:-}" value
     while true; do
         if [[ -n "$default_value" ]]; then
-            read -r -p "Day of month [$default_value]: " value
+            read_answer "Day of month [$default_value]: " value
             value="${value:-$default_value}"
         else
-            read -r -p 'Day of month (1-31): ' value
+            read_answer 'Day of month (1-31): ' value
         fi
         value="$(trim "$value")"
         if [[ "$value" =~ ^([1-9]|[12][0-9]|3[01])$ ]]; then
@@ -305,10 +309,10 @@ prompt_dependencies() {
 
     while true; do
         if [[ -n "$default_value" ]]; then
-            read -r -p "Dependencies, comma/space separated [$default_value] (use '-' for none): " raw
+            read_answer "Dependencies, comma/space separated [$default_value] (use '-' for none): " raw
             [[ -n "$raw" ]] || raw="$default_value"
         else
-            read -r -p 'Dependencies, comma/space separated (leave empty for none): ' raw
+            read_answer 'Dependencies, comma/space separated (leave empty for none): ' raw
         fi
         [[ "$raw" == "-" ]] && raw=""
         dependencies="$(normalize_dependencies "$raw")"
@@ -476,7 +480,7 @@ collect_existing_units() {
 prompt_unique_unit() {
     local default_value="${1:-}" unit
     while true; do
-        unit="$(prompt_required 'Primary user service' "$default_value")"
+        unit="$(prompt_required 'Primary user service' "$default_value")" || return 1
         if ! validate_unit_name "$unit"; then
             prompt_log "Enter a valid systemd .service unit name."
             continue
@@ -769,7 +773,7 @@ migrate_legacy() {
     local command="$HOME/.local/bin/octoserat"
     local enabled="$HOME/.config/systemd/user/default.target.wants/octoserat.service"
     local manifest="$HOME/.local/share/doc/octoserat/SHA256SUMS.installed"
-    local file sum backup old_target="" active=0
+    local file sum backup old_target="" active=0 reload=0 failed=0
     local -a legacy=()
 
     for file in "$command" "$unit"; do
@@ -797,6 +801,7 @@ migrate_legacy() {
         fail "unexpected file at $enabled; inspect it before migrating"
     fi
     if [[ -e "$unit" || -n "$old_target" ]]; then
+        reload=1
         systemctl --user show-environment >/dev/null || fail "log into your systemd user session to migrate"
         if systemctl --user is-active --quiet octoserat.service; then active=1; fi
     fi
@@ -809,15 +814,17 @@ migrate_legacy() {
     # Retain old files until all backups exist. Restore the originals if
     # reloading the vendor unit or restarting an existing service fails.
     if [[ -n "$old_target" ]]; then ln -sfnT -- "$vendor" "$enabled"; fi
-    if ! rm -- "${legacy[@]}" || {
-        [[ -f "$backup/octoserat.service" || -n "$old_target" ]] && {
-            ! systemctl --user daemon-reload ||
-                { ((active == 1)) && ! systemctl --user restart octoserat.service; }
-        }
-    }; then
+    rm -- "${legacy[@]}" || failed=1
+    if ((reload && !failed)); then
+        systemctl --user daemon-reload || failed=1
+        if ((active && !failed)); then
+            systemctl --user try-restart octoserat.service || failed=1
+        fi
+    fi
+    if ((failed)); then
         for file in "${legacy[@]}"; do cp -p -- "$backup/${file##*/}" "$file"; done
         if [[ -n "$old_target" ]]; then ln -sfnT -- "$old_target" "$enabled"; fi
-        if [[ -f "$backup/octoserat.service" || -n "$old_target" ]]; then
+        if ((reload)); then
             systemctl --user daemon-reload || true
             if ((active == 1)); then systemctl --user restart octoserat.service || true; fi
         fi

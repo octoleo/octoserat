@@ -1,0 +1,8 @@
+#!/bin/bash
+set -e
+# An offline root has no running user managers of its own.
+[[ ${DPKG_ROOT:-/} == / ]] || exit 0
+# Even purge leaves user-owned configuration and user enablement links untouched.
+if [[ $1 == remove && -d /run/systemd/system ]] && command -v deb-systemd-invoke >/dev/null; then
+    deb-systemd-invoke --user daemon-reload
+fi

@@ -1,0 +1,13 @@
+Package: octoserat
+Section: utils
+Priority: optional
+Architecture: all
+Maintainer: Llewellyn van der Merwe <llewellyn@vdm.io>
+Depends: bash (>= 5), coreutils, util-linux, systemd (>= 252), dbus-user-session, init-system-helpers (>= 1.66)
+Recommends: bash-completion, libpam-systemd, man-db
+Homepage: https://github.com/octoleo/octoserat
+Description: Exclusive scheduler for systemd user services
+ Rotate interval-based services and reserve daily, weekly, or monthly
+ windows for fixed-time work. OctoSerat manages one primary service at a
+ time and can start and stop its dependencies in a configured order.
+ Each user can configure and enable the Bash scheduler independently.
