@@ -49,7 +49,7 @@ EOF_CONFIG
 }
 
 test_version_output() {
-    assert_eq 'OctoSerat 2.2.0' "$("${ROOT_DIR}/src/octoserat" --version)"
+    assert_eq "OctoSerat $(cat "$ROOT_DIR/VERSION")" "$("${ROOT_DIR}/src/octoserat" --version)"
 }
 
 test_help_output() {
@@ -57,6 +57,18 @@ test_help_output() {
     output="$("${ROOT_DIR}/src/octoserat" --help)"
     assert_contains "$output" 'systemd user services'
     assert_contains "$output" '--cycles COUNT'
+    assert_contains "$output" 'octoserat configure'
+}
+
+test_first_run_points_to_configure() {
+    local temp_dir output
+    temp_dir=$(mktemp -d)
+    trap 'rm -rf "$temp_dir"' RETURN
+    if output=$(HOME="$temp_dir" "$ROOT_DIR/src/octoserat" 2>&1); then
+        fail "no-argument run with no schedule should fail"
+    fi
+    assert_contains "$output" 'octoserat configure'
+    [[ ! -e "$temp_dir/.config/octoserat/octoserat.conf" ]] || fail "unexpected schedule"
 }
 
 test_check_prints_first_service() {
@@ -248,6 +260,7 @@ test_timed_only_configuration_runs() {
 }
 
 run_test "version output" test_version_output
+run_test "first use points to configure" test_first_run_points_to_configure
 run_test "help output" test_help_output
 run_test "check output" test_check_prints_first_service
 run_test "check rejects invalid config" test_check_rejects_invalid_config

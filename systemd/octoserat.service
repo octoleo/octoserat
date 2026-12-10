@@ -1,10 +1,11 @@
 [Unit]
 Description=OctoSerat Exclusive User-Service Scheduler
-Documentation=file:%h/.local/share/doc/octoserat/README.md
+Documentation=file:/usr/share/doc/octoserat/README.md
+ConditionPathExists=%h/.config/octoserat/octoserat.conf
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/octoserat --config %h/.config/octoserat/octoserat.conf
+ExecStart=/usr/bin/octoserat --config %h/.config/octoserat/octoserat.conf
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=60s
