@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Integration test for a disposable VM with systemd as PID 1.
+# Requires root. Installs and purges the supplied package and creates one user.
+set -Eeuo pipefail
+
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+[[ $EUID == 0 && $# == 1 ]] || die "usage: sudo bash $0 /path/to/octoserat.deb"
+[[ $(cat /proc/1/comm) == systemd ]] || die "a booted systemd VM is required"
+deb=$(realpath "$1")
+[[ $(dpkg-deb -f "$deb" Package) == octoserat ]] || die "expected the octoserat package"
+[[ $(dpkg-deb -f "$deb" Architecture) == all ]] || die "expected an architecture-independent package"
+version=$(dpkg-deb -f "$deb" Version)
+# Refuse to disturb an installed package or its residual configuration.
+[[ -z $(dpkg-query -W -f='${db:Status-Abbrev}' octoserat 2>/dev/null) ]] || die "octoserat is already known to dpkg; use a clean VM"
+
+work=$(mktemp -d)
+user=octoserat-test
+home=/home/$user
+if id "$user" >/dev/null 2>&1 || [[ -e $home ]]; then
+    rmdir "$work"
+    die "$user or $home already exists"
+fi
+export DEBIAN_FRONTEND=noninteractive
+useradd -m -s /bin/bash "$user"
+uid=$(id -u "$user")
+as_user() {
+    runuser -u "$user" -- env -u SUDO_USER -u SUDO_UID -u SUDO_GID HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"
+}
+ctl() { as_user systemctl --user "$@"; }
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    if (( rc )); then
+        journalctl -b --no-pager "_UID=$uid" -n 120
+        dpkg-query -W octoserat
+    fi
+    apt-get -qy purge octoserat >/dev/null 2>&1
+    loginctl disable-linger "$user"
+    loginctl terminate-user "$user"
+    systemctl stop "user@$uid.service"
+    userdel -r "$user"
+    rm -rf -- "$work"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'echo "Package integration test failed at line $LINENO" >&2' ERR
+
+loginctl enable-linger "$user"
+systemctl start "user@$uid.service"
+for ((i=0; i<50; i++)); do
+    ctl show-environment >/dev/null 2>&1 && break
+    sleep 0.2
+done
+ctl show-environment >/dev/null
+# Hosted images set the runner account's session variables system-wide.
+# Give services spawned by the disposable manager their own login environment.
+ctl set-environment HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+    XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share"
+as_user systemd-run --user --wait --pipe --quiet /usr/bin/systemctl --user show-environment > "$work/manager-environment"
+grep -Fxq "XDG_RUNTIME_DIR=/run/user/$uid" "$work/manager-environment"
+
+# There was no previous APT release. Exercise dpkg's real upgrade path with a
+# local pre-release version of these files, then install the unmodified artifact.
+dpkg-deb -R "$deb" "$work/previous"
+sed -i "s/^Version:.*/Version: $version~ci/" "$work/previous/DEBIAN/control"
+dpkg-deb --root-owner-group -b "$work/previous" "$work/previous.deb"
+chmod 0755 "$work"
+apt-get -qy install "$work/previous.deb"
+[[ $(dpkg-query -W -f='${Version}' octoserat) == "$version~ci" ]]
+[[ $(as_user bash -c 'command -v octoserat') == /usr/bin/octoserat ]]
+unit=octoserat.service
+ctl daemon-reload
+[[ $(realpath "$(ctl show --value -p FragmentPath "$unit")") == /usr/lib/systemd/user/"$unit" ]]
+[[ $(ctl is-enabled "$unit" || :) == disabled ]]
+[[ $(ctl is-active "$unit" || :) == inactive ]]
+[[ ! -e "$home/.config/octoserat/octoserat.conf" ]]
+
+# These real oneshot services record the order in which systemd executes them.
+unitdir=$home/.config/systemd/user
+as_user mkdir -p "$unitdir"
+for name in first second helper clock; do
+    as_user tee "$unitdir/$name.service" >/dev/null <<UNIT
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo start-$name >> %h/events'
+ExecStop=/bin/sh -c 'echo stop-$name >> %h/events'
+UNIT
+done
+ctl daemon-reload
+write_schedule() { as_user tee "$home/project.conf" >/dev/null; }
+configure() { as_user octoserat configure --config "$home/project.conf"; }
+write_schedule <<'CONFIG'
+octoserat_service --unit first.service --run 1s --off 10s --dependencies helper.service
+octoserat_service --unit second.service --run 1s --off 10s
+CONFIG
+configure
+config=$home/.config/octoserat/octoserat.conf
+[[ $(stat -c %a "$config") == 600 ]]
+cmp "$home/project.conf" "$config"
+[[ $(ctl is-active "$unit" || :) == inactive ]]
+
+as_user octoserat --check
+# Exercise man-db and bash-completion through normal package discovery paths.
+as_user env MANPAGER=cat MANWIDTH=80 man octoserat > "$work/man.txt"
+grep -Fq octoserat_timed_service "$work/man.txt"
+as_user bash --noprofile --norc -s <<'COMPLETION'
+cd "$HOME" || exit 1
+source /usr/share/bash-completion/bash_completion || exit 1
+# The framework's default completion function discovers packages on demand.
+spec=$(complete -p -D) || exit 1
+[[ $spec =~ -F[[:space:]]+([^[:space:]]+) ]] || exit 1
+"${BASH_REMATCH[1]}" octoserat || :
+spec=$(complete -p octoserat) || exit 1
+[[ $spec =~ -F[[:space:]]+([^[:space:]]+) ]] || exit 1
+handler=${BASH_REMATCH[1]}
+check_completion() {
+    local expected=$1 item
+    shift
+    COMP_WORDS=("$@")
+    COMP_CWORD=$(($# - 1))
+    COMP_LINE="${COMP_WORDS[*]}"
+    COMP_POINT=${#COMP_LINE}
+    COMPREPLY=()
+    "$handler" octoserat "${COMP_WORDS[COMP_CWORD]}" "${COMP_WORDS[COMP_CWORD-1]}"
+    for item in "${COMPREPLY[@]}"; do
+        [[ $item != "$expected" ]] || return 0
+    done
+    printf 'Missing completion %s for %s\n' "$expected" "$COMP_LINE" >&2
+    return 1
+}
+check_completion configure octoserat con || exit 1
+check_completion --version octoserat --ver || exit 1
+check_completion project.conf octoserat configure --config project.c || exit 1
+COMPLETION
+as_user timeout 30 octoserat --cycles 2
+expected=$'start-helper\nstart-first\nstop-first\nstop-helper\nstart-second\nstop-second'
+[[ $(cat "$home/events") == "$expected" ]] || die "unexpected service rotation: $(cat "$home/events")"
+
+# Configure a currently active fixed-time window. No interval may run while
+# the clock service owns the slot; keep it active during upgrade and removal.
+start=$(date -d '10 minutes ago' +%H:%M)
+end=$(date -d '10 minutes' +%H:%M)
+write_schedule <<CONFIG
+octoserat_service --unit first.service --run 1s --off 10s
+octoserat_timed_service --unit clock.service --schedule daily --start $start --end $end
+CONFIG
+configure
+as_user truncate -s0 "$home/events"
+ctl enable --now "$unit"
+for ((i=0; i<50; i++)); do
+    ctl is-active --quiet clock.service && break
+    sleep 0.2
+done
+ctl is-active --quiet clock.service
+[[ $(cat "$home/events") == start-clock ]] || die "interval ran during the fixed-time window"
+
+# Never substitute the fixture for the .deb that gets uploaded to the feed.
+install -m 0644 "$deb" "$work/release.deb"
+apt-get -qy install "$work/release.deb"
+[[ $(dpkg-query -W -f='${Version}' octoserat) == "$version" ]]
+[[ $(as_user octoserat --version) == "OctoSerat $version" ]]
+cmp "$home/project.conf" "$config"
+ctl is-active --quiet "$unit"
+ctl is-active --quiet clock.service
+[[ $(cat "$home/events") == start-clock ]] || die "upgrading interrupted the active window"
+
+apt-get -qy remove octoserat
+[[ ! -e /usr/bin/octoserat && ! -e /usr/lib/systemd/user/"$unit" ]]
+[[ ! -e /usr/share/man/man1/octoserat.1.gz && ! -e /usr/share/bash-completion/completions/octoserat ]]
+if ctl is-active --quiet "$unit"; then die "removed scheduler is still running"; fi
+[[ $(ctl is-active clock.service || :) == inactive ]]
+[[ $(cat "$home/events") == $'start-clock\nstop-clock' ]] || die "removal did not stop the managed service cleanly"
+cmp "$home/project.conf" "$config"
+apt-get -qy purge octoserat
+cmp "$home/project.conf" "$config"
+printf 'APT lifecycle and systemd user scheduling passed for %s.\n' "$version"
+
+bash tests/test-legacy-migration.sh "$deb" "$user"

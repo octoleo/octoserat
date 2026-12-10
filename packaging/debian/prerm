@@ -1,0 +1,40 @@
+#!/bin/bash
+set -eu
+# An offline root has no running user managers of its own.
+[[ ${DPKG_ROOT:-/} == / ]] || exit 0
+# An upgrade must not interrupt a run. During removal stop only the packaged
+# service. A legacy unit in a user's home can have the very same unit name.
+[[ $1 == remove && -d /run/systemd/system ]] || exit 0
+result=0
+if [[ -x /usr/sbin/policy-rc.d ]]; then
+    /usr/sbin/policy-rc.d octoserat.service stop || result=$?
+    case $result in
+        0|101|104) ;;
+        *) echo "Could not determine local service policy (exit $result)" >&2; exit "$result" ;;
+    esac
+fi
+
+managers=$(systemctl list-units --type=service --state=active --plain --no-legend 'user@*.service')
+while read -r manager _; do
+    [[ $manager =~ ^user@([0-9]+)\.service$ ]] || continue
+    ctl=(systemctl --user --machine="${BASH_REMATCH[1]}@.host")
+    if ! fragment=$("${ctl[@]}" show --property=FragmentPath --value octoserat.service); then
+        # A session may have logged out since list-units. Fail only for a live
+        # manager so removal can be retried without losing the service binary.
+        if systemctl --quiet is-active "$manager"; then exit 1; fi
+        continue
+    fi
+    case "$fragment" in
+        /usr/lib/systemd/user/octoserat.service|/lib/systemd/user/octoserat.service)
+            if [[ $result == 101 ]]; then
+                state=$("${ctl[@]}" show --property=ActiveState --value octoserat.service)
+                case "$state" in
+                    inactive|failed) continue ;;
+                esac
+                echo "Local policy forbids stopping octoserat.service for $manager. Stop the scheduler in that session and retry removal." >&2
+                exit 1
+            fi
+            "${ctl[@]}" stop octoserat.service
+            ;;
+    esac
+done <<< "$managers"

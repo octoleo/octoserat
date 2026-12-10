@@ -1,0 +1,291 @@
+.TH OCTOSERAT 1 "2026-12-10" "OctoSerat 3.0.0" "User Commands"
+.SH NAME
+octoserat \- schedule systemd user services in one exclusive execution slot
+.SH SYNOPSIS
+.B octoserat
+.RB [ \-\-config
+.IR file ]
+.RB [ \-\-check " | " \-\-once " | " \-\-cycles
+.IR count ]
+.br
+.B octoserat configure
+.RB [ \-\-config
+.IR file " | " \-\-reconfigure " | " \-\-non-interactive ]
+.br
+.B octoserat migrate
+.br
+.B octoserat
+.RB [ \-h " | " \-\-help " | " \-\-version ]
+.SH DESCRIPTION
+.B octoserat
+schedules primary services in the current user's systemd manager.
+It rotates interval services and gives fixed-time services priority during
+their daily, weekly, or monthly windows.
+Each declaration can specify dependencies to start before its primary and
+stop afterward.
+.PP
+Run it as the service owner.
+With no arguments it runs the saved schedule in the foreground.
+If no schedule exists, it prints first-time setup instructions.
+The packaged user unit runs the same command in the background.
+Installation alone does not start a scheduler.
+.PP
+Leave the managed primaries disabled and avoid other triggers such as timers.
+OctoSerat uses
+.B systemctl \-\-user
+to start and stop declared units.
+Other clients and relationships in the units themselves can also activate
+services independently.
+.SH COMMANDS
+.TP
+.B configure
+Create a schedule interactively, edit the current declarations, or append
+services. Press Enter to accept displayed defaults. Enter a single hyphen
+at the dependency-list prompt to clear existing dependencies.
+The manager validates changes, saves the previous configuration as a private
+backup, and restarts the scheduler if it is already active.
+.TP
+.BI "configure \-\-config " file
+Validate and install a private copy of a trusted Bash configuration as this
+user's default schedule. To validate without saving, see
+.BR \-\-check .
+.TP
+.B configure \-\-reconfigure
+Start the wizard with Yes as the default answer to the question about
+editing existing services.
+.TP
+.B configure \-\-non-interactive
+Validate and preserve the existing default schedule without prompting.
+An absent schedule is an error. Supply an input file with
+.B configure \-\-config
+to initialize a schedule noninteractively.
+.TP
+.B migrate
+Switch an installation made by the old per-user installer to the packaged
+command and user unit. See
+.BR MIGRATION .
+.SH OPTIONS
+.TP
+.BI "\-\-config " file
+Read this trusted schedule for this invocation.
+This runtime option does not install the file.
+.TP
+.B \-\-check
+Read the configuration, validate its declarations, print the effective
+schedule, and exit without asking systemd to start or stop services.
+It does not check whether the units are installed.
+.TP
+.B \-\-once
+Run one primary lifecycle, then exit. With only timed services it can wait
+until the next eligible window.
+.TP
+.BI "\-\-cycles " count
+Run at most the specified positive number of primary lifecycles, then exit.
+A primary that started and was interrupted by a timed takeover counts.
+.TP
+.BR \-h ", " \-\-help
+Display command help. Use
+.B octoserat configure \-\-help
+or
+.B octoserat migrate \-\-help
+for the corresponding subcommand.
+.TP
+.B \-\-version
+Print the version and exit.
+.SH CONFIGURATION
+A schedule is a Bash file sourced as its owner, including when using
+.BR \-\-check .
+Review files from other projects before importing or checking them.
+The wizard saves the default file with mode 0600.
+Declare at least one primary. Each primary may appear only once and must not
+also be a dependency. Use full systemd user service names ending in
+.BR .service .
+.SS Interval declarations
+.B octoserat_service
+requires
+.BR \-\-unit ,
+.BR \-\-run ,
+and
+.BR \-\-off .
+The run duration must be positive. The preferred off duration can be zero.
+Optional
+.B \-\-max-off
+defaults to the preferred off duration and must be at least as long.
+Durations are whole seconds or integers followed by one of
+.BR s ", " m ", " h ", or " d
+(seconds, minutes, hours, or days).
+Use 90s for a minute and a half.
+.PP
+.EX
+octoserat_service \e
+    \-\-unit indexer.service \-\-run 2m \-\-off 10m \-\-max-off 15m
+.EE
+.PP
+With no active timed window, the first declared interval service starts on
+initial dispatch. Thereafter, eligible services are selected by earliest
+maximum-off deadline, with declaration order breaking ties.
+Eligibility and deadline are measured from the last primary stop.
+Dependency startup time is subtracted from both dispatch times.
+Validation rejects estimated interval utilization above 100 percent.
+It sums (dependency startup + run + dependency shutdown) / (run + maximum off)
+over interval declarations. Fixed-time windows suspend interval deadlines.
+.SS Fixed-time declarations
+.B octoserat_timed_service
+requires
+.BR \-\-unit ,
+.BR \-\-schedule ,
+.BR \-\-start ,
+and
+.BR \-\-end .
+Specify local 24-hour times as HH:MM or HH:MM:SS.
+An earlier end time crosses midnight. Start and end must differ.
+Select one of the following schedules.
+.TP
+.B daily
+Run every day. Omit
+.BR \-\-day .
+.TP
+.B weekly
+Give
+.B \-\-day
+a weekday name, common abbreviation, or ISO weekday number
+(1 for Monday through 7 for Sunday).
+.TP
+.B monthly
+Give
+.B \-\-day
+a calendar day from 1 to 31. Months without that date are skipped.
+.PP
+.EX
+octoserat_timed_service \e
+    \-\-unit export.service \-\-schedule weekly \-\-day Friday \e
+    \-\-start 22:00 \-\-end 02:00
+.EE
+.PP
+A fixed-time service takes the slot from the start of its dependency warm-up
+through its shutdown sequence.
+Interval work yields at the takeover boundary, skipping its normal dependency
+shutdown delay. When choosing among overlapping eligible timed services,
+the first declared has priority. A service whose window remains open after
+the current one finishes may run for the remainder. Plan disjoint windows
+when each service needs its entire allocation.
+.SS Dependencies
+Either declaration accepts
+.B \-\-dependencies
+followed by the unit names
+as one quoted, space-separated argument. Names must be unique within the
+list. Dependencies start in the listed order and stop in reverse order.
+Optional
+.B \-\-dependency-startup
+sets the warm-up before starting the primary.
+.B \-\-dependency-shutdown
+sets the delay after stopping the primary.
+Both default to zero. Nonzero delays require a dependency list.
+A timed service entering an already-started window can start its primary only
+if time remains after the required warm-up.
+.SH SERVICE MANAGEMENT
+On startup the scheduler attempts to stop the declared primaries and
+dependencies to establish its starting state. Use a configuration containing
+only units that the scheduler should control.
+A per-user lock prevents a second scheduler using the same lock from
+running concurrently. SIGINT or SIGTERM requests a shutdown and cleanup
+of the current lifecycle.
+.PP
+Run these commands in the service owner's login session.
+.PP
+.EX
+octoserat configure
+octoserat \-\-check
+systemctl \-\-user daemon-reload
+systemctl \-\-user enable \-\-now octoserat.service
+systemctl \-\-user status octoserat.service
+journalctl \-\-user \-fu octoserat.service
+.EE
+.PP
+After editing the file by hand or upgrading the package, use
+.B systemctl \-\-user try-restart octoserat.service
+to apply changes to a running instance. This interrupts its current cycle.
+To stop now and disable automatic startup, use
+.BR "systemctl \-\-user disable \-\-now octoserat.service" .
+.SH EXAMPLES
+Try the installed example from a user session with no scheduler running.
+It starts a harmless user service, lets it sleep for five seconds, then
+stops it. This leaves the saved schedule unchanged.
+.PP
+.EX
+demo=/usr/share/doc/octoserat/examples/project
+systemctl \-\-user \-\-runtime link "$demo/octoserat-demo.service"
+systemctl \-\-user daemon-reload
+octoserat \-\-config "$demo/schedule.conf" \-\-check
+octoserat \-\-config "$demo/schedule.conf" \-\-once
+.EE
+.PP
+Projects can ship a standard systemd user unit and a declaration for owners
+to append to their own schedule. Keep the units visible to the service
+owner and leave their activation to that account's scheduler.
+.SH MIGRATION
+After installing the APT package, bypass any old executable in
+.I ~/.local/bin
+by invoking the packaged command by absolute path, once per affected user.
+.PP
+.EX
+/usr/bin/octoserat migrate
+hash \-r
+command \-v octoserat
+octoserat \-\-check
+systemctl \-\-user cat octoserat.service
+.EE
+.PP
+Migration recognizes the previous installer files by their recorded hashes.
+It backs up the old command and unit, preserves the private schedule and
+enablement, and restarts an active service to use the packaged unit.
+Choose a suitable point to interrupt a running cycle. Review any unrecognized
+or modified files manually. The old installer's uninstall operation deletes
+user configuration and should not be used for migration.
+.SH PACKAGE REMOVAL
+Each user who wants permanent deactivation should first run
+.BR "systemctl \-\-user disable \-\-now octoserat.service" .
+The administrator can then run
+.B sudo apt remove octoserat
+or
+.BR "sudo apt purge octoserat" .
+Both preserve schedules, backups, and user-owned project units.
+.SH FILES
+.TP
+.I ~/.config/octoserat/octoserat.conf
+Default trusted schedule. The configuration manager stores private backups
+in the same directory.
+.TP
+.I ~/.local/state/octoserat/daemon.lock
+Default scheduler lock. Migration backups are in sibling directories named
+.IR legacy-* .
+.TP
+.I /usr/lib/systemd/user/octoserat.service
+Packaged unit for the systemd user manager.
+.TP
+.I /usr/share/doc/octoserat/
+Installed README and examples, including the project service and schedule.
+.SH ENVIRONMENT
+.TP
+.B OCTOSERAT_CONFIG_FILE
+Set the default runtime schedule path.
+.B \-\-config
+takes precedence. The configuration manager writes to its usual private path.
+.TP
+.BR OCTOSERAT_RUNTIME_DIR ", " OCTOSERAT_LOCK_FILE
+Override the runtime directory or lock file for a foreground scheduler.
+Changing the directory alone does not change the default lock path.
+Schedulers that must share a slot must use the same lock.
+.SH EXIT STATUS
+Zero indicates successful completion. A nonzero status indicates an error,
+such as an invalid schedule, unavailable user manager during a service
+operation, or lock already held by another scheduler.
+.SH SEE ALSO
+.BR bash (1),
+.BR flock (1),
+.BR journalctl (1),
+.BR loginctl (1),
+.BR systemctl (1),
+.BR systemd.service (5),
+.BR systemd.unit (5),
+.BR apt (8)

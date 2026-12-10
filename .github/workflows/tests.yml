@@ -2,27 +2,66 @@ name: Tests
 
 on:
   pull_request:
-    branches:
-      - master
+    branches: [master]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
-  bash-tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
+  build:
+    name: Build architecture-independent package
+    runs-on: ubuntu-24.04
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the Debian package
+        run: |
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+          export SOURCE_DATE_EPOCH
+          make deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-universal
+          path: dist/*.deb
+          if-no-files-found: error
 
-      - name: Show Bash version
-        run: bash --version
-
-      - name: Validate shell syntax
-        run: bash -n octoserat.sh src/octoserat tests/*.sh
-
-      - name: Run OctoSerat tests
-        run: make test
+  package:
+    name: Test package on ${{ matrix.suite }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: noble
+            runner: ubuntu-24.04
+          - suite: resolute
+            runner: ubuntu-26.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check runner and run the Bash test suite
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          source /etc/os-release
+          [[ "$VERSION_CODENAME" == "$SUITE" ]]
+          make check test
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb-universal
+          path: dist
+      - name: Install manual and shell-completion test dependencies
+        run: |
+          if ! command -v man >/dev/null || [[ ! -r /usr/share/bash-completion/bash_completion ]]; then
+            sudo apt-get update -q
+            sudo apt-get install -qy man-db bash-completion
+          fi
+      - name: Test APT and a real systemd user manager
+        run: sudo bash tests/test-package-systemd.sh "dist/octoserat_$(cat VERSION)_all.deb"

@@ -18,6 +18,7 @@ if [[ "$*" == "--user is-active --quiet octoserat.service" ]]; then
     [[ "${FAKE_SYSTEMCTL_ACTIVE:-0}" == "1" ]] && exit 0
     exit 3
 fi
+if [[ "$*" == "--user try-restart octoserat.service" && "${FAKE_RESTART_FAIL:-0}" == 1 ]]; then exit 1; fi
 
 exit 0
 EOF_FAKE
@@ -37,8 +38,7 @@ run_manager() {
         HOME="$home_dir" \
         FAKE_SYSTEMCTL_LOG="${home_dir}/systemctl.log" \
         FAKE_SYSTEMCTL_ACTIVE="${FAKE_SYSTEMCTL_ACTIVE:-0}" \
-        OCTOSERAT_MANAGER_TEST_MODE=1 \
-        "${ROOT_DIR}/octoserat.sh" "$@"
+        "${ROOT_DIR}/src/octoserat" configure "$@"
 }
 
 write_valid_config() {
@@ -76,11 +76,10 @@ test_interactive_install_without_dependencies() {
 
     config="${home_dir}/.config/octoserat/octoserat.conf"
     assert_file_exists "$config"
-    assert_executable "${home_dir}/.local/bin/octoserat"
-    assert_file_exists "${home_dir}/.config/systemd/user/octoserat.service"
+    [[ ! -e "$home_dir/.local/bin/octoserat" ]] || fail "unexpected per-user runtime"
+    [[ ! -e "$home_dir/.config/systemd/user/octoserat.service" ]] || fail "unexpected per-user unit"
     assert_eq 600 "$(stat -c '%a' "$config")"
     assert_eq 700 "$(stat -c '%a' "${home_dir}/.config/octoserat")"
-    assert_eq 700 "$(stat -c '%a' "${home_dir}/.local/state/octoserat")"
 
     content="$(cat "$config")"
     assert_contains "$content" '--unit alpha.service'
@@ -101,7 +100,7 @@ test_interactive_install_with_dependencies() {
     assert_contains "$content" '--dependencies one.service\ two.service'
     assert_contains "$content" '--dependency-startup 5s'
     assert_contains "$content" '--dependency-shutdown 1s'
-    HOME="$home_dir" "${home_dir}/.local/bin/octoserat" --config "$config" --check >/dev/null
+    HOME="$home_dir" "${ROOT_DIR}/src/octoserat" --config "$config" --check >/dev/null
 }
 
 test_interactive_loop_adds_multiple_services() {
@@ -284,7 +283,7 @@ test_manager_never_starts_or_enables_octoserat() {
     run_manager "$home_dir" $'1\nalpha.service\n1m\n10m\n11m\n\nn\n' >/dev/null
     calls="$(cat "${home_dir}/systemctl.log")"
     assert_contains "$calls" '--user is-active --quiet octoserat.service'
-    assert_contains "$calls" '--user daemon-reload'
+    assert_not_contains "$calls" '--user daemon-reload'
     assert_not_contains "$calls" '--user restart octoserat.service'
     assert_not_contains "$calls" '--user enable'
 }
@@ -345,8 +344,7 @@ test_invalid_supplied_config_is_rejected() {
 
     set +e
     PATH="${home_dir}/fake-bin:${PATH}" HOME="$home_dir" FAKE_SYSTEMCTL_LOG="${home_dir}/systemctl.log" \
-    OCTOSERAT_MANAGER_TEST_MODE=1 \
-        "${ROOT_DIR}/octoserat.sh" --config "$supplied" >/dev/null 2>&1
+        "${ROOT_DIR}/src/octoserat" configure --config "$supplied" >/dev/null 2>&1
     status=$?
     set -e
     assert_status_failure "$status"
@@ -362,8 +360,7 @@ test_noninteractive_without_config_fails() {
 
     set +e
     PATH="${home_dir}/fake-bin:${PATH}" HOME="$home_dir" FAKE_SYSTEMCTL_LOG="${home_dir}/systemctl.log" \
-    OCTOSERAT_MANAGER_TEST_MODE=1 \
-        "${ROOT_DIR}/octoserat.sh" --non-interactive >/dev/null 2>&1
+        "${ROOT_DIR}/src/octoserat" configure --non-interactive >/dev/null 2>&1
     status=$?
     set -e
     assert_status_failure "$status"
@@ -372,7 +369,7 @@ test_noninteractive_without_config_fails() {
 test_user_unit_uses_home_specifier_and_user_target() {
     local content
     content="$(cat "${ROOT_DIR}/systemd/octoserat.service")"
-    assert_contains "$content" 'ExecStart=%h/.local/bin/octoserat'
+    assert_contains "$content" 'ExecStart=/usr/bin/octoserat'
     assert_contains "$content" '--config %h/.config/octoserat/octoserat.conf'
     assert_contains "$content" 'WantedBy=default.target'
     assert_not_contains "$content" 'multi-user.target'
@@ -380,138 +377,124 @@ test_user_unit_uses_home_specifier_and_user_target() {
     assert_not_contains "$content" '/etc/octoserat'
 }
 
-test_root_execution_is_rejected_outside_test_mode() {
+test_sudo_execution_is_rejected() {
     local home_dir status output
-    ((EUID == 0)) || return 0
     home_dir="$(mktemp -d)"
     trap 'rm -rf "$home_dir"' RETURN
 
     set +e
-    output="$(HOME="$home_dir" "${ROOT_DIR}/octoserat.sh" --non-interactive 2>&1)"
+    output="$(HOME="$home_dir" SUDO_USER=another-user "${ROOT_DIR}/src/octoserat" configure --non-interactive 2>&1)"
     status=$?
     set -e
     assert_status_failure "$status"
     assert_contains "$output" 'do not run this manager as root'
 }
 
-test_runtime_is_refreshed_and_hash_verified() {
-    local home_dir supplied installed manifest source_hash installed_hash
-    home_dir="$(mktemp -d)"
+test_eof_cancels_wizard_without_writing_config() {
+    local home_dir output status=0
+    home_dir=$(mktemp -d)
     trap 'rm -rf "$home_dir"' RETURN
-    supplied="${home_dir}/supplied.conf"
-    write_valid_config "$supplied"
-
-    run_manager "$home_dir" '' --config "$supplied" >/dev/null
-    installed="${home_dir}/.local/bin/octoserat"
-    manifest="${home_dir}/.local/share/doc/octoserat/SHA256SUMS.installed"
-
-    printf '\n# deliberately stale installed runtime\n' >> "$installed"
-    run_manager "$home_dir" '' --non-interactive >/dev/null
-
-    cmp -s "${ROOT_DIR}/src/octoserat" "$installed" || \
-        fail "installed runtime should exactly match the repository runtime"
-
-    source_hash="$(sha256sum "${ROOT_DIR}/src/octoserat" | awk '{print $1}')"
-    installed_hash="$(sha256sum "$installed" | awk '{print $1}')"
-    assert_eq "$source_hash" "$installed_hash"
-    assert_file_exists "$manifest"
-    assert_contains "$(cat "$manifest")" "${source_hash}  .local/bin/octoserat"
+    output=$(printf '1\n' | HOME="$home_dir" timeout 3 "$ROOT_DIR/src/octoserat" configure 2>&1) || status=$?
+    assert_eq 1 "$status"
+    assert_contains "$output" 'input ended'
+    [[ ! -e "$home_dir/.config/octoserat/octoserat.conf" ]] || fail "partial schedule saved"
 }
 
-test_active_service_restarts_after_runtime_update() {
-    local home_dir supplied calls
-    home_dir="$(mktemp -d)"
-    trap 'rm -rf "$home_dir"' RETURN
-    supplied="${home_dir}/supplied.conf"
-    write_valid_config "$supplied"
-
-    run_manager "$home_dir" '' --config "$supplied" >/dev/null
-    printf '\n# stale runtime\n' >> "${home_dir}/.local/bin/octoserat"
-
-    FAKE_SYSTEMCTL_ACTIVE=1 run_manager "$home_dir" '' --non-interactive >/dev/null
-    calls="$(cat "${home_dir}/systemctl.log")"
-    assert_contains "$calls" '--user is-active --quiet octoserat.service'
-    assert_contains "$calls" '--user restart octoserat.service'
-}
-
-test_active_service_is_not_restarted_when_files_are_current() {
-    local home_dir supplied calls
-    home_dir="$(mktemp -d)"
-    trap 'rm -rf "$home_dir"' RETURN
-    supplied="${home_dir}/supplied.conf"
-    write_valid_config "$supplied"
-
-    run_manager "$home_dir" '' --config "$supplied" >/dev/null
-    FAKE_SYSTEMCTL_ACTIVE=1 run_manager "$home_dir" '' --non-interactive >/dev/null
-    calls="$(cat "${home_dir}/systemctl.log")"
-
-    assert_contains "$calls" '--user is-active --quiet octoserat.service'
-    assert_not_contains "$calls" '--user restart octoserat.service'
-}
-
-test_complete_uninstall_removes_octoserat_files() {
-    local home_dir supplied calls
-    home_dir="$(mktemp -d)"
-    trap 'rm -rf "$home_dir"' RETURN
-    supplied="${home_dir}/supplied.conf"
-    write_valid_config "$supplied"
-
-    run_manager "$home_dir" '' --config "$supplied" >/dev/null
-    printf 'backup\n' > "${home_dir}/.config/octoserat/octoserat.conf.manual.bak"
-    printf 'state\n' > "${home_dir}/.local/state/octoserat/test.state"
-    mkdir -p "${home_dir}/.config/systemd/user/default.target.wants"
-    ln -s ../octoserat.service \
-        "${home_dir}/.config/systemd/user/default.target.wants/octoserat.service"
-
-    run_manager "$home_dir" '' --uninstall --yes >/dev/null
-    calls="$(cat "${home_dir}/systemctl.log")"
-
-    [[ ! -e "${home_dir}/.local/bin/octoserat" ]] || fail "runtime should be removed"
-    [[ ! -e "${home_dir}/.config/systemd/user/octoserat.service" ]] || fail "unit should be removed"
-    [[ ! -e "${home_dir}/.config/octoserat" ]] || fail "configuration directory should be removed"
-    [[ ! -e "${home_dir}/.local/state/octoserat" ]] || fail "state directory should be removed"
-    [[ ! -e "${home_dir}/.local/share/doc/octoserat" ]] || fail "documentation should be removed"
-    [[ ! -e "${home_dir}/.config/systemd/user/default.target.wants/octoserat.service" ]] || \
-        fail "enablement symlink should be removed"
-
-    assert_contains "$calls" '--user disable --now octoserat.service'
-    assert_contains "$calls" '--user reset-failed octoserat.service'
-    assert_contains "$calls" '--user daemon-reload'
-}
-
-test_cancelled_uninstall_preserves_installation() {
+test_active_service_reloads_only_changed_configuration() {
     local home_dir supplied
     home_dir="$(mktemp -d)"
     trap 'rm -rf "$home_dir"' RETURN
-    supplied="${home_dir}/supplied.conf"
+    supplied="$home_dir/schedule"
     write_valid_config "$supplied"
+    FAKE_SYSTEMCTL_ACTIVE=1 run_manager "$home_dir" '' --config "$supplied" >/dev/null
+    assert_contains "$(cat "$home_dir/systemctl.log")" '--user try-restart octoserat.service'
+    FAKE_SYSTEMCTL_ACTIVE=1 run_manager "$home_dir" '' --non-interactive >/dev/null
+    assert_not_contains "$(cat "$home_dir/systemctl.log")" 'restart'
+}
 
+test_unchanged_and_invalid_import_preserve_existing_schedule() {
+    local home_dir supplied
+    home_dir="$(mktemp -d)"
+    trap 'rm -rf "$home_dir"' RETURN
+    supplied="$home_dir/schedule"
+    write_valid_config "$supplied"
     run_manager "$home_dir" '' --config "$supplied" >/dev/null
-    run_manager "$home_dir" $'n\n' --uninstall >/dev/null
+    run_manager "$home_dir" '' --config "$supplied" >/dev/null
+    printf '%s\n' 'octoserat_service --unit t.service --run 0s --off 1s' > "$home_dir/bad"
+    if run_manager "$home_dir" '' --config "$home_dir/bad" >/dev/null 2>&1; then
+        fail "invalid import succeeded"
+    fi
+    cmp "$supplied" "$home_dir/.config/octoserat/octoserat.conf"
+    assert_eq 0 "$(find "$home_dir/.config/octoserat" -type f -name '*.bak' | wc -l)"
+}
 
-    assert_executable "${home_dir}/.local/bin/octoserat"
-    assert_file_exists "${home_dir}/.config/octoserat/octoserat.conf"
-    assert_file_exists "${home_dir}/.config/systemd/user/octoserat.service"
+migration_fixture() {
+    local home_dir=$1 prefix=$2
+    mkdir -p "$prefix"/{bin,lib/octoserat,lib/systemd/user,share/octoserat}
+    cp "$ROOT_DIR/src/octoserat" "$prefix/bin/"
+    cp "$ROOT_DIR/lib/octoserat/configure" "$prefix/lib/octoserat/"
+    cp "$ROOT_DIR/VERSION" "$prefix/share/octoserat/"
+    cp "$ROOT_DIR/systemd/octoserat.service" "$prefix/lib/systemd/user/"
+    mkdir -p "$home_dir"/{.local/bin,.config/systemd/user/default.target.wants,.local/share/doc/octoserat,.config/octoserat}
+    printf 'legacy binary\n' > "$home_dir/.local/bin/octoserat"
+    printf 'legacy unit\n' > "$home_dir/.config/systemd/user/octoserat.service"
+    ln -s ../octoserat.service "$home_dir/.config/systemd/user/default.target.wants/octoserat.service"
+    ( cd "$home_dir" && sha256sum .local/bin/octoserat .config/systemd/user/octoserat.service > .local/share/doc/octoserat/SHA256SUMS.installed )
+    write_valid_config "$home_dir/.config/octoserat/octoserat.conf"
+    make_fake_systemctl "$home_dir/fake-bin"
+}
+
+run_migrate() {
+    local home_dir=$1 prefix=$2
+    HOME="$home_dir" PATH="$home_dir/fake-bin:$PATH" FAKE_SYSTEMCTL_LOG="$home_dir/systemctl.log" \
+        "$prefix/bin/octoserat" migrate
+}
+
+test_legacy_migration_preserves_enabled_state_and_config() {
+    local tmp home_dir prefix
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' RETURN
+    home_dir="$tmp/home" prefix="$tmp/usr"
+    migration_fixture "$home_dir" "$prefix"
+    cp "$home_dir/.config/octoserat/octoserat.conf" "$tmp/original.conf"
+    FAKE_SYSTEMCTL_ACTIVE=1 run_migrate "$home_dir" "$prefix" >/dev/null
+    cmp "$tmp/original.conf" "$home_dir/.config/octoserat/octoserat.conf"
+    [[ ! -e "$home_dir/.local/bin/octoserat" && ! -e "$home_dir/.config/systemd/user/octoserat.service" ]] || fail "legacy files still shadow package"
+    assert_eq "$prefix/lib/systemd/user/octoserat.service" "$(readlink -f "$home_dir/.config/systemd/user/default.target.wants/octoserat.service")"
+    assert_contains "$(cat "$home_dir/systemctl.log")" '--user try-restart octoserat.service'
+    assert_eq 2 "$(find "$home_dir/.local/state/octoserat" -type f | wc -l)"
+    assert_contains "$(run_migrate "$home_dir" "$prefix")" 'No legacy'
+}
+
+test_modified_legacy_unit_aborts_before_moving_files() {
+    local tmp
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' RETURN
+    migration_fixture "$tmp/home" "$tmp/usr"
+    printf 'custom unit\n' >> "$tmp/home/.config/systemd/user/octoserat.service"
+    if run_migrate "$tmp/home" "$tmp/usr" >/dev/null 2>&1; then fail "moved custom file"; fi
+    assert_file_exists "$tmp/home/.local/bin/octoserat"
+    assert_eq ../octoserat.service "$(readlink "$tmp/home/.config/systemd/user/default.target.wants/octoserat.service")"
+}
+
+test_migration_failure_restores_originals() {
+    local tmp
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' RETURN
+    migration_fixture "$tmp/home" "$tmp/usr"
+    if FAKE_SYSTEMCTL_ACTIVE=1 FAKE_RESTART_FAIL=1 run_migrate "$tmp/home" "$tmp/usr" >/dev/null 2>&1; then
+        fail "failed restart must fail migration"
+    fi
+    assert_eq ../octoserat.service "$(readlink "$tmp/home/.config/systemd/user/default.target.wants/octoserat.service")"
+    ( cd "$tmp/home" && sha256sum -c .local/share/doc/octoserat/SHA256SUMS.installed )
 }
 
 test_manager_help_and_version() {
     local help version
-    help="$("${ROOT_DIR}/octoserat.sh" --help)"
-    version="$("${ROOT_DIR}/octoserat.sh" --version)"
-
-    assert_contains "$help" 'Usage: ./octoserat.sh'
-    assert_contains "$help" '--uninstall'
-    assert_contains "$help" 'atomically refreshes'
-    assert_eq 'OctoSerat manager 2.2.0' "$version"
-}
-
-test_repository_uses_manager_and_source_layout() {
-    assert_executable "${ROOT_DIR}/octoserat.sh"
-    assert_executable "${ROOT_DIR}/src/octoserat"
-    assert_file_exists "${ROOT_DIR}/systemd/octoserat.service"
-    assert_file_exists "${ROOT_DIR}/config/octoserat.conf.example"
-    [[ ! -e "${ROOT_DIR}/install.sh" ]] || fail "legacy install.sh should not remain"
-    [[ ! -e "${ROOT_DIR}/octoserat" ]] || fail "runtime source should live under src"
+    help="$("${ROOT_DIR}/src/octoserat" configure --help)"
+    version="$("${ROOT_DIR}/src/octoserat" configure --version)"
+    assert_contains "$help" 'Usage: octoserat configure'
+    assert_eq "OctoSerat $(cat "$ROOT_DIR/VERSION")" "$version"
 }
 
 run_test "interactive install without dependencies" test_interactive_install_without_dependencies
@@ -533,14 +516,14 @@ run_test "reconfigure creates backup" test_reconfigure_creates_backup
 run_test "invalid supplied config rejected" test_invalid_supplied_config_is_rejected
 run_test "noninteractive without config fails" test_noninteractive_without_config_fails
 run_test "user unit paths and target" test_user_unit_uses_home_specifier_and_user_target
-run_test "root install rejected" test_root_execution_is_rejected_outside_test_mode
+run_test "sudo configuration rejected" test_sudo_execution_is_rejected
 
-run_test "runtime is refreshed and hash verified" test_runtime_is_refreshed_and_hash_verified
-run_test "active service restarts after runtime update" test_active_service_restarts_after_runtime_update
-run_test "current active service is not restarted" test_active_service_is_not_restarted_when_files_are_current
-run_test "complete uninstall removes files" test_complete_uninstall_removes_octoserat_files
-run_test "cancelled uninstall preserves files" test_cancelled_uninstall_preserves_installation
+run_test "incomplete wizard input cancels without saving" test_eof_cancels_wizard_without_writing_config
+run_test "active scheduler reloads only a changed schedule" test_active_service_reloads_only_changed_configuration
+run_test "unchanged and invalid imports preserve configuration" test_unchanged_and_invalid_import_preserve_existing_schedule
+run_test "legacy migration preserves enabled state and config" test_legacy_migration_preserves_enabled_state_and_config
+run_test "modified legacy overrides are preserved" test_modified_legacy_unit_aborts_before_moving_files
+run_test "failed migration restores originals" test_migration_failure_restores_originals
 run_test "manager help and version" test_manager_help_and_version
-run_test "manager and source repository layout" test_repository_uses_manager_and_source_layout
 
 finish_tests

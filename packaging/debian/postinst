@@ -1,0 +1,8 @@
+#!/bin/bash
+set -e
+# An offline root has no running user managers of its own.
+[[ ${DPKG_ROOT:-/} == / ]] || exit 0
+# Refresh existing managers' unit caches without enabling, starting or restarting.
+if [[ $1 == configure && -d /run/systemd/system ]]; then
+    deb-systemd-invoke --user daemon-reload
+fi

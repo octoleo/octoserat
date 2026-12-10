@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.0.0 – first APT package (2026-12-10)
+
+- Release 3.0.0 as the first APT package, following the 2.2.0 standalone runtime.
+- Deliver the Bash scheduler and systemd user unit through the signed OctoLeo APT repository for Ubuntu Noble and Resolute.
+- Add an installed `octoserat configure` wizard and explicit migration from the standalone installation while preserving per-user schedules.
+- Use APT for installation, upgrade and removal. Keep package-owned files shared and user configuration private.
+- Ship a manual page, Bash completion and a runnable example for projects. Test the Debian package lifecycle alongside the existing scheduler behavior.
+
 ## 2.2.0 - 2026-07-11
 
 - Replaced the top-level `install.sh` entry point with `octoserat.sh`.
