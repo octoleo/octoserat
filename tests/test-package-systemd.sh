@@ -45,6 +45,7 @@ cleanup() {
     exit "$rc"
 }
 trap cleanup EXIT
+trap 'echo "Package integration test failed at line $LINENO" >&2' ERR
 
 loginctl enable-linger "$user"
 systemctl start "user@$uid.service"
@@ -53,6 +54,13 @@ for ((i=0; i<50; i++)); do
     sleep 0.2
 done
 ctl show-environment >/dev/null
+# Hosted images set the runner account's session variables system-wide.
+# Give services spawned by the disposable manager their own login environment.
+ctl set-environment HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+    XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share"
+as_user systemd-run --user --wait --pipe --quiet /usr/bin/systemctl --user show-environment > "$work/manager-environment"
+grep -Fxq "XDG_RUNTIME_DIR=/run/user/$uid" "$work/manager-environment"
 
 # There was no previous APT release. Exercise dpkg's real upgrade path with a
 # local pre-release version of these files, then install the unmodified artifact.
