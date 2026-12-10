@@ -1,0 +1,47 @@
+# OctoSerat service schedule configuration.
+#
+# This is a trusted shell configuration sourced by OctoSerat. Keep the
+# installed copy private to your user (mode 0600).
+
+# Interval service without dependencies.
+octoserat_service \
+    --unit "service-one.service" \
+    --run 1m \
+    --off 10m \
+    --max-off 11m
+
+# Interval service with dependencies.
+octoserat_service \
+    --unit "service-two.service" \
+    --run 5m \
+    --off 5m \
+    --max-off 6m \
+    --dependencies "helper-one.service helper-two.service" \
+    --dependency-startup 5s \
+    --dependency-shutdown 1s
+
+# Fixed-time service that runs every day.
+octoserat_timed_service \
+    --unit "daily-window.service" \
+    --schedule daily \
+    --start 08:00 \
+    --end 09:00
+
+# Fixed-time service that runs every Friday and crosses midnight.
+octoserat_timed_service \
+    --unit "friday-window.service" \
+    --schedule weekly \
+    --day Friday \
+    --start 22:00 \
+    --end 02:00
+
+# Fixed-time service that runs on the 5th day of each month.
+octoserat_timed_service \
+    --unit "monthly-window.service" \
+    --schedule monthly \
+    --day 5 \
+    --start 01:00 \
+    --end 03:00 \
+    --dependencies "monthly-helper.service" \
+    --dependency-startup 10s \
+    --dependency-shutdown 2s

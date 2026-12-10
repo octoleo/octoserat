@@ -1,0 +1,1216 @@
+#!/usr/bin/env bash
+#
+# OctoSerat - exclusive scheduler for systemd user services.
+#
+# OctoSerat manages two kinds of primary service:
+#   1. Interval services that rotate according to run/off durations.
+#   2. Fixed-time services that own the slot during daily, weekly, or monthly
+#      time windows.
+#
+# Every systemd operation is explicitly scoped to the current user's manager
+# through `systemctl --user`. The sequential scheduler and its fixed-time
+# preemption rules ensure that two configured primary services never run at the
+# same time.
+
+set -Eeuo pipefail
+
+readonly OCTOSERAT_NAME="OctoSerat"
+readonly OCTOSERAT_VERSION="2.2.0"
+readonly OCTOSERAT_DEFAULT_CONFIG="${HOME}/.config/octoserat/octoserat.conf"
+readonly OCTOSERAT_DEFAULT_RUNTIME_DIR="${HOME}/.local/state/octoserat"
+readonly OCTOSERAT_DEFAULT_LOCK_FILE="${OCTOSERAT_DEFAULT_RUNTIME_DIR}/daemon.lock"
+readonly OCTOSERAT_UTILIZATION_SCALE=1000000
+
+CONFIG_FILE="${OCTOSERAT_CONFIG_FILE:-${OCTOSERAT_DEFAULT_CONFIG}}"
+RUNTIME_DIR="${OCTOSERAT_RUNTIME_DIR:-${OCTOSERAT_DEFAULT_RUNTIME_DIR}}"
+LOCK_FILE="${OCTOSERAT_LOCK_FILE:-${OCTOSERAT_DEFAULT_LOCK_FILE}}"
+
+# All configured primary units, in top-to-bottom declaration order.
+declare -a PRIMARY_UNITS=()
+declare -A PRIMARY_INDEX=()
+declare -A PRIMARY_KIND=()
+
+# Interval-service configuration. SERVICE_UNITS preserves interval declaration
+# order and remains the tie-breaker for equal maximum-off deadlines.
+declare -a SERVICE_UNITS=()
+declare -A SERVICE_INDEX=()
+declare -A SERVICE_RUN=()
+declare -A SERVICE_OFF=()
+declare -A SERVICE_MAX_OFF=()
+declare -A SERVICE_DEPENDENCIES=()
+declare -A SERVICE_DEP_START=()
+declare -A SERVICE_DEP_STOP=()
+declare -A SERVICE_LAST_STOP=()
+
+# Fixed-time service configuration. TIMED_UNITS preserves declaration order.
+declare -a TIMED_UNITS=()
+declare -A TIMED_INDEX=()
+declare -A TIMED_SCHEDULE=()
+declare -A TIMED_DAY=()
+declare -A TIMED_START=()
+declare -A TIMED_END=()
+declare -A TIMED_DEPENDENCIES=()
+declare -A TIMED_DEP_START=()
+declare -A TIMED_DEP_STOP=()
+
+# Every direct systemd target must be present here before it may be controlled.
+declare -A ALLOWED_UNITS=()
+CONFIG_ERROR=0
+
+# Active lifecycle state used by shutdown and failure cleanup.
+CURRENT_PRIMARY=""
+declare -a CURRENT_DEPENDENCIES=()
+SHUTDOWN_REQUESTED=0
+LOCK_FD=""
+PRIMARY_STARTED=0
+
+log() {
+    printf '%s [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$OCTOSERAT_NAME" "$*"
+}
+
+warn() {
+    printf '%s [%s] WARNING: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$OCTOSERAT_NAME" "$*" >&2
+}
+
+error() {
+    printf '%s [%s] ERROR: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$OCTOSERAT_NAME" "$*" >&2
+}
+
+die() {
+    error "$*"
+    exit 1
+}
+
+usage() {
+    cat <<EOF_USAGE
+Usage: octoserat [OPTIONS]
+
+Schedule configured systemd user services without primary-service overlap.
+
+Options:
+  --config FILE   Use FILE instead of ${OCTOSERAT_DEFAULT_CONFIG}
+  --check         Validate and display the effective schedule
+  --once          Run one primary lifecycle, then exit
+  --cycles COUNT  Run COUNT primary lifecycles, then exit
+  --version       Print the version
+  -h, --help      Show this help
+EOF_USAGE
+}
+
+# Accept whole seconds or one suffix: s, m, h, or d.
+parse_duration() {
+    local value="$1"
+    local number multiplier
+
+    [[ "$value" =~ ^([0-9]+)([smhd]?)$ ]] || return 1
+    number="${BASH_REMATCH[1]}"
+
+    case "${BASH_REMATCH[2]}" in
+        ''|s) multiplier=1 ;;
+        m) multiplier=60 ;;
+        h) multiplier=3600 ;;
+        d) multiplier=86400 ;;
+        *) return 1 ;;
+    esac
+
+    printf '%d\n' "$((10#$number * multiplier))"
+}
+
+validate_unit_name() {
+    [[ "$1" =~ ^[-A-Za-z0-9_.@:+]+\.service$ ]]
+}
+
+validate_time_of_day() {
+    [[ "$1" =~ ^([01][0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$ ]]
+}
+
+# Convert accepted weekday names or numbers to ISO weekday numbers (Mon=1).
+normalize_weekday() {
+    case "${1,,}" in
+        1|mon|monday) printf '1\n' ;;
+        2|tue|tues|tuesday) printf '2\n' ;;
+        3|wed|wednesday) printf '3\n' ;;
+        4|thu|thur|thurs|thursday) printf '4\n' ;;
+        5|fri|friday) printf '5\n' ;;
+        6|sat|saturday) printf '6\n' ;;
+        7|sun|sunday) printf '7\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+weekday_name() {
+    case "$1" in
+        1) printf 'Monday\n' ;;
+        2) printf 'Tuesday\n' ;;
+        3) printf 'Wednesday\n' ;;
+        4) printf 'Thursday\n' ;;
+        5) printf 'Friday\n' ;;
+        6) printf 'Saturday\n' ;;
+        7) printf 'Sunday\n' ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+config_error() {
+    CONFIG_ERROR=1
+    error "$*"
+    return 1
+}
+
+register_primary() {
+    local unit="$1" kind="$2"
+
+    [[ -z "${PRIMARY_INDEX[$unit]+x}" ]] || {
+        config_error "duplicate primary service: $unit"
+        return 1
+    }
+
+    PRIMARY_INDEX["$unit"]="${#PRIMARY_UNITS[@]}"
+    PRIMARY_KIND["$unit"]="$kind"
+    PRIMARY_UNITS+=("$unit")
+}
+
+validate_dependencies() {
+    local unit="$1" dependencies="$2" dependency
+    declare -A seen_dependencies=()
+
+    for dependency in $dependencies; do
+        validate_unit_name "$dependency" || {
+            config_error "$unit has invalid dependency: $dependency"
+            return 1
+        }
+        [[ "$dependency" != "$unit" ]] || {
+            config_error "$unit cannot depend on itself"
+            return 1
+        }
+        [[ -z "${seen_dependencies[$dependency]+x}" ]] || {
+            config_error "$unit lists dependency twice: $dependency"
+            return 1
+        }
+        seen_dependencies["$dependency"]=1
+    done
+}
+
+# Register one interval service from the sourced shell configuration.
+#
+# Required: --unit, --run, --off
+# Optional: --max-off, --dependencies, --dependency-startup,
+#           --dependency-shutdown
+#
+# Dependency options are omitted completely when a service has none.
+octoserat_service() {
+    local unit="" run_value="" off_value="" max_off_value=""
+    local dependencies="" dep_start_value="0" dep_stop_value="0"
+    local run_seconds off_seconds max_off_seconds dep_start_seconds dep_stop_seconds
+
+    while (($# > 0)); do
+        case "$1" in
+            --unit|--run|--off|--max-off|--dependencies|--dependency-startup|--dependency-shutdown)
+                (($# >= 2)) || {
+                    config_error "missing value after $1"
+                    return 1
+                }
+                case "$1" in
+                    --unit) unit="$2" ;;
+                    --run) run_value="$2" ;;
+                    --off) off_value="$2" ;;
+                    --max-off) max_off_value="$2" ;;
+                    --dependencies) dependencies="$2" ;;
+                    --dependency-startup) dep_start_value="$2" ;;
+                    --dependency-shutdown) dep_stop_value="$2" ;;
+                esac
+                shift 2
+                ;;
+            *)
+                config_error "unknown octoserat_service option: $1"
+                return 1
+                ;;
+        esac
+    done
+
+    [[ -n "$unit" ]] || {
+        config_error "octoserat_service requires --unit"
+        return 1
+    }
+    validate_unit_name "$unit" || {
+        config_error "invalid systemd service unit: $unit"
+        return 1
+    }
+    [[ -n "$run_value" ]] || {
+        config_error "$unit requires --run"
+        return 1
+    }
+    [[ -n "$off_value" ]] || {
+        config_error "$unit requires --off"
+        return 1
+    }
+
+    run_seconds="$(parse_duration "$run_value")" || {
+        config_error "$unit has invalid --run duration: $run_value"
+        return 1
+    }
+    off_seconds="$(parse_duration "$off_value")" || {
+        config_error "$unit has invalid --off duration: $off_value"
+        return 1
+    }
+    max_off_seconds="$off_seconds"
+    if [[ -n "$max_off_value" ]]; then
+        max_off_seconds="$(parse_duration "$max_off_value")" || {
+            config_error "$unit has invalid --max-off duration: $max_off_value"
+            return 1
+        }
+    fi
+    dep_start_seconds="$(parse_duration "$dep_start_value")" || {
+        config_error "$unit has invalid --dependency-startup duration: $dep_start_value"
+        return 1
+    }
+    dep_stop_seconds="$(parse_duration "$dep_stop_value")" || {
+        config_error "$unit has invalid --dependency-shutdown duration: $dep_stop_value"
+        return 1
+    }
+
+    ((run_seconds > 0)) || {
+        config_error "$unit --run must be greater than zero"
+        return 1
+    }
+    ((max_off_seconds >= off_seconds)) || {
+        config_error "$unit --max-off must be greater than or equal to --off"
+        return 1
+    }
+    if [[ -z "$dependencies" ]] && ((dep_start_seconds > 0 || dep_stop_seconds > 0)); then
+        config_error "$unit has dependency timing but no --dependencies"
+        return 1
+    fi
+    validate_dependencies "$unit" "$dependencies" || return 1
+    register_primary "$unit" interval || return 1
+
+    SERVICE_INDEX["$unit"]="${#SERVICE_UNITS[@]}"
+    SERVICE_UNITS+=("$unit")
+    SERVICE_RUN["$unit"]="$run_seconds"
+    SERVICE_OFF["$unit"]="$off_seconds"
+    SERVICE_MAX_OFF["$unit"]="$max_off_seconds"
+    SERVICE_DEPENDENCIES["$unit"]="$dependencies"
+    SERVICE_DEP_START["$unit"]="$dep_start_seconds"
+    SERVICE_DEP_STOP["$unit"]="$dep_stop_seconds"
+}
+
+# Register one fixed-time service.
+#
+# Required for all schedules: --unit, --schedule, --start, --end
+# Required for weekly/monthly: --day
+# Optional: --dependencies, --dependency-startup, --dependency-shutdown
+#
+# Examples:
+#   --schedule daily   --start 08:00 --end 09:00
+#   --schedule weekly  --day Friday --start 18:00 --end 22:00
+#   --schedule monthly --day 5      --start 01:00 --end 03:00
+#
+# An end time earlier than the start time means the window crosses midnight.
+octoserat_timed_service() {
+    local unit="" schedule="" day_value="" start_time="" end_time=""
+    local dependencies="" dep_start_value="0" dep_stop_value="0"
+    local normalized_day="" dep_start_seconds dep_stop_seconds
+
+    while (($# > 0)); do
+        case "$1" in
+            --unit|--schedule|--day|--start|--end|--dependencies|--dependency-startup|--dependency-shutdown)
+                (($# >= 2)) || {
+                    config_error "missing value after $1"
+                    return 1
+                }
+                case "$1" in
+                    --unit) unit="$2" ;;
+                    --schedule) schedule="${2,,}" ;;
+                    --day) day_value="$2" ;;
+                    --start) start_time="$2" ;;
+                    --end) end_time="$2" ;;
+                    --dependencies) dependencies="$2" ;;
+                    --dependency-startup) dep_start_value="$2" ;;
+                    --dependency-shutdown) dep_stop_value="$2" ;;
+                esac
+                shift 2
+                ;;
+            *)
+                config_error "unknown octoserat_timed_service option: $1"
+                return 1
+                ;;
+        esac
+    done
+
+    [[ -n "$unit" ]] || {
+        config_error "octoserat_timed_service requires --unit"
+        return 1
+    }
+    validate_unit_name "$unit" || {
+        config_error "invalid systemd service unit: $unit"
+        return 1
+    }
+    case "$schedule" in
+        daily)
+            [[ -z "$day_value" ]] || {
+                config_error "$unit daily schedule must not use --day"
+                return 1
+            }
+            ;;
+        weekly)
+            [[ -n "$day_value" ]] || {
+                config_error "$unit weekly schedule requires --day"
+                return 1
+            }
+            normalized_day="$(normalize_weekday "$day_value")" || {
+                config_error "$unit has invalid weekly day: $day_value"
+                return 1
+            }
+            ;;
+        monthly)
+            [[ "$day_value" =~ ^([1-9]|[12][0-9]|3[01])$ ]] || {
+                config_error "$unit monthly --day must be between 1 and 31"
+                return 1
+            }
+            normalized_day="$((10#$day_value))"
+            ;;
+        *)
+            config_error "$unit --schedule must be daily, weekly, or monthly"
+            return 1
+            ;;
+    esac
+
+    validate_time_of_day "$start_time" || {
+        config_error "$unit has invalid --start time: $start_time"
+        return 1
+    }
+    validate_time_of_day "$end_time" || {
+        config_error "$unit has invalid --end time: $end_time"
+        return 1
+    }
+    [[ "$start_time" != "$end_time" ]] || {
+        config_error "$unit --start and --end cannot be equal"
+        return 1
+    }
+
+    dep_start_seconds="$(parse_duration "$dep_start_value")" || {
+        config_error "$unit has invalid --dependency-startup duration: $dep_start_value"
+        return 1
+    }
+    dep_stop_seconds="$(parse_duration "$dep_stop_value")" || {
+        config_error "$unit has invalid --dependency-shutdown duration: $dep_stop_value"
+        return 1
+    }
+    if [[ -z "$dependencies" ]] && ((dep_start_seconds > 0 || dep_stop_seconds > 0)); then
+        config_error "$unit has dependency timing but no --dependencies"
+        return 1
+    fi
+    validate_dependencies "$unit" "$dependencies" || return 1
+    register_primary "$unit" timed || return 1
+
+    TIMED_INDEX["$unit"]="${#TIMED_UNITS[@]}"
+    TIMED_UNITS+=("$unit")
+    TIMED_SCHEDULE["$unit"]="$schedule"
+    TIMED_DAY["$unit"]="$normalized_day"
+    TIMED_START["$unit"]="$start_time"
+    TIMED_END["$unit"]="$end_time"
+    TIMED_DEPENDENCIES["$unit"]="$dependencies"
+    TIMED_DEP_START["$unit"]="$dep_start_seconds"
+    TIMED_DEP_STOP["$unit"]="$dep_stop_seconds"
+}
+
+reset_configuration() {
+    PRIMARY_UNITS=()
+    PRIMARY_INDEX=()
+    PRIMARY_KIND=()
+    SERVICE_UNITS=()
+    SERVICE_INDEX=()
+    SERVICE_RUN=()
+    SERVICE_OFF=()
+    SERVICE_MAX_OFF=()
+    SERVICE_DEPENDENCIES=()
+    SERVICE_DEP_START=()
+    SERVICE_DEP_STOP=()
+    SERVICE_LAST_STOP=()
+    TIMED_UNITS=()
+    TIMED_INDEX=()
+    TIMED_SCHEDULE=()
+    TIMED_DAY=()
+    TIMED_START=()
+    TIMED_END=()
+    TIMED_DEPENDENCIES=()
+    TIMED_DEP_START=()
+    TIMED_DEP_STOP=()
+    ALLOWED_UNITS=()
+    CONFIG_ERROR=0
+}
+
+schedule_utilization() {
+    local unit slot period share total=0
+
+    for unit in "${SERVICE_UNITS[@]}"; do
+        slot=$((SERVICE_DEP_START[$unit] + SERVICE_RUN[$unit] + SERVICE_DEP_STOP[$unit]))
+        period=$((SERVICE_RUN[$unit] + SERVICE_MAX_OFF[$unit]))
+        share=$(((slot * OCTOSERAT_UTILIZATION_SCALE + period - 1) / period))
+        total=$((total + share))
+    done
+
+    printf '%d\n' "$total"
+}
+
+dependencies_for() {
+    local unit="$1"
+    case "${PRIMARY_KIND[$unit]}" in
+        interval) printf '%s\n' "${SERVICE_DEPENDENCIES[$unit]}" ;;
+        timed) printf '%s\n' "${TIMED_DEPENDENCIES[$unit]}" ;;
+        *) return 1 ;;
+    esac
+}
+
+validate_configuration() {
+    local unit dependency utilization dependencies
+    declare -A primary_units=()
+
+    ((${#PRIMARY_UNITS[@]} > 0)) || {
+        error "configuration contains no OctoSerat service entries"
+        return 1
+    }
+
+    for unit in "${PRIMARY_UNITS[@]}"; do
+        primary_units["$unit"]=1
+        ALLOWED_UNITS["$unit"]=1
+    done
+
+    for unit in "${PRIMARY_UNITS[@]}"; do
+        dependencies="$(dependencies_for "$unit")"
+        for dependency in $dependencies; do
+            [[ -z "${primary_units[$dependency]+x}" ]] || {
+                error "$dependency cannot be both a primary and a dependency"
+                return 1
+            }
+            ALLOWED_UNITS["$dependency"]=1
+        done
+    done
+
+    # This check applies to interval services only. Fixed-time windows have
+    # explicit priority and intentionally suspend interval max-off guarantees.
+    utilization="$(schedule_utilization)"
+    if ((utilization > OCTOSERAT_UTILIZATION_SCALE)); then
+        error "the interval schedule requests more than 100% of the rotation slot"
+        error "reduce run/dependency times or increase maximum off times"
+        return 1
+    fi
+}
+
+load_configuration() {
+    local file="$1"
+
+    [[ -r "$file" ]] || {
+        error "configuration is not readable: $file"
+        return 1
+    }
+
+    reset_configuration
+    # This is a trusted user-owned shell configuration.
+    # shellcheck disable=SC1090
+    source "$file" || true
+
+    ((CONFIG_ERROR == 0)) || return 1
+    validate_configuration
+}
+
+now_epoch() {
+    date +%s
+}
+
+# On startup all interval services are assumed to have already been off long
+# enough. This keeps the original deterministic behavior: if no fixed-time
+# window owns the slot, the first interval entry starts immediately.
+initialize_schedule() {
+    local now="$1" unit
+
+    for unit in "${SERVICE_UNITS[@]}"; do
+        SERVICE_LAST_STOP["$unit"]=$((now - SERVICE_OFF[$unit]))
+    done
+}
+
+acquire_lock() {
+    mkdir -p "$RUNTIME_DIR"
+    chmod 700 "$RUNTIME_DIR"
+    exec {LOCK_FD}>"$LOCK_FILE"
+    flock -n "$LOCK_FD" || die "another OctoSerat scheduler is already running"
+}
+
+assert_allowed_unit() {
+    [[ -n "${ALLOWED_UNITS[$1]+x}" ]] || {
+        error "refusing to control unconfigured unit: $1"
+        return 1
+    }
+}
+
+# The literal --user flag is deliberately not configurable.
+systemctl_user() {
+    local action="$1" unit="$2"
+
+    assert_allowed_unit "$unit" || return 1
+    case "$action" in
+        start|stop) ;;
+        *)
+            error "unsupported systemctl action: $action"
+            return 1
+            ;;
+    esac
+
+    systemctl --user "$action" "$unit"
+}
+
+start_unit() {
+    log "starting $1"
+    systemctl_user start "$1"
+}
+
+stop_unit() {
+    log "stopping $1"
+    systemctl_user stop "$1"
+}
+
+# Establish a known stopped state, touching only configured primary and
+# dependency units.
+normalize_units() {
+    local unit dependency dependencies
+    declare -A stopped=()
+
+    for unit in "${PRIMARY_UNITS[@]}"; do
+        systemctl_user stop "$unit" >/dev/null 2>&1 || true
+        stopped["$unit"]=1
+    done
+
+    for unit in "${PRIMARY_UNITS[@]}"; do
+        dependencies="$(dependencies_for "$unit")"
+        for dependency in $dependencies; do
+            [[ -n "${stopped[$dependency]+x}" ]] && continue
+            systemctl_user stop "$dependency" >/dev/null 2>&1 || true
+            stopped["$dependency"]=1
+        done
+    done
+}
+
+sleep_for() {
+    local seconds="$1" target current remaining
+
+    [[ "${OCTOSERAT_NO_SLEEP:-0}" == "1" ]] && return 0
+    ((seconds > 0)) || return 0
+
+    target=$(($(now_epoch) + seconds))
+    while ((SHUTDOWN_REQUESTED == 0)); do
+        current="$(now_epoch)"
+        ((current < target)) || return 0
+        remaining=$((target - current))
+        sleep "$remaining" || true
+    done
+    return 1
+}
+
+sleep_until_epoch() {
+    local target="$1" now
+
+    now="$(now_epoch)"
+    ((target > now)) || return 0
+    sleep_for "$((target - now))"
+}
+
+# Sleep for a duration but never beyond a fixed-time takeover boundary.
+# Returns 0 for a complete sleep, 2 when the boundary preempted the sleep, and
+# 1 when shutdown interrupted it.
+sleep_bounded() {
+    local duration="$1" boundary="${2:-0}" now normal_end
+
+    if ((duration <= 0)); then
+        sleep_for 0
+        return $?
+    fi
+    ((boundary > 0)) || {
+        sleep_for "$duration"
+        return $?
+    }
+
+    now="$(now_epoch)"
+    ((boundary > now)) || return 2
+    normal_end=$((now + duration))
+
+    if ((boundary < normal_end)); then
+        sleep_for "$((boundary - now))" || return 1
+        return 2
+    fi
+
+    sleep_for "$duration"
+}
+
+stop_current_lifecycle() {
+    local index
+
+    if [[ -n "$CURRENT_PRIMARY" ]]; then
+        stop_unit "$CURRENT_PRIMARY" || true
+        CURRENT_PRIMARY=""
+    fi
+
+    for ((index=${#CURRENT_DEPENDENCIES[@]} - 1; index >= 0; index--)); do
+        stop_unit "${CURRENT_DEPENDENCIES[$index]}" || true
+    done
+    CURRENT_DEPENDENCIES=()
+}
+
+start_dependency_list() {
+    local unit="$1" dependencies="$2" dependency
+
+    CURRENT_PRIMARY=""
+    CURRENT_DEPENDENCIES=()
+
+    for dependency in $dependencies; do
+        if ! start_unit "$dependency"; then
+            error "failed to start dependency $dependency for $unit"
+            stop_current_lifecycle
+            return 1
+        fi
+        CURRENT_DEPENDENCIES+=("$dependency")
+    done
+}
+
+stop_dependency_list() {
+    local unit="$1" index dependency
+
+    for ((index=${#CURRENT_DEPENDENCIES[@]} - 1; index >= 0; index--)); do
+        dependency="${CURRENT_DEPENDENCIES[$index]}"
+        if ! stop_unit "$dependency"; then
+            error "failed to stop dependency $dependency after $unit"
+            stop_current_lifecycle
+            return 1
+        fi
+    done
+    CURRENT_DEPENDENCIES=()
+}
+
+# Run an interval lifecycle. A non-zero takeover epoch preempts the lifecycle
+# so a fixed-time service can own the slot. Return code 2 means clean
+# preemption, not failure.
+run_interval_lifecycle() {
+    local unit="$1" takeover_epoch="${2:-0}" sleep_status=0
+
+    PRIMARY_STARTED=0
+    start_dependency_list "$unit" "${SERVICE_DEPENDENCIES[$unit]}" || return 1
+
+    if sleep_bounded "${SERVICE_DEP_START[$unit]}" "$takeover_epoch"; then
+        :
+    else
+        sleep_status=$?
+        stop_current_lifecycle
+        ((sleep_status == 2)) && return 2
+        return 1
+    fi
+
+    if ! start_unit "$unit"; then
+        error "failed to start primary $unit"
+        stop_current_lifecycle
+        return 1
+    fi
+    CURRENT_PRIMARY="$unit"
+    PRIMARY_STARTED=1
+
+    log "$unit owns the interval slot for up to ${SERVICE_RUN[$unit]} seconds"
+    if sleep_bounded "${SERVICE_RUN[$unit]}" "$takeover_epoch"; then
+        sleep_status=0
+    else
+        sleep_status=$?
+        ((sleep_status == 2)) || {
+            stop_current_lifecycle
+            return 1
+        }
+    fi
+
+    if ! stop_unit "$unit"; then
+        error "failed to stop primary $unit"
+        stop_current_lifecycle
+        return 1
+    fi
+    CURRENT_PRIMARY=""
+    SERVICE_LAST_STOP["$unit"]="$(now_epoch)"
+
+    if ((sleep_status == 2)); then
+        log "$unit yielded to a fixed-time service"
+        stop_dependency_list "$unit" || return 1
+        return 2
+    fi
+
+    sleep_for "${SERVICE_DEP_STOP[$unit]}" || {
+        stop_current_lifecycle
+        return 1
+    }
+    stop_dependency_list "$unit"
+}
+
+# Backward-compatible function used by the original tests and shell callers.
+run_lifecycle() {
+    run_interval_lifecycle "$1" 0
+}
+
+# Return "unit|wait_seconds" for interval services.
+#
+# Dependencies are dispatched early so the primary starts near its preferred
+# time. Selection uses the earliest adjusted maximum-off deadline; declaration
+# order resolves equal deadlines.
+select_next_service() {
+    local now="$1" unit eligible deadline index
+    local selected="" selected_deadline=0 selected_index=0 earliest=0
+
+    for unit in "${SERVICE_UNITS[@]}"; do
+        eligible=$((SERVICE_LAST_STOP[$unit] + SERVICE_OFF[$unit] - SERVICE_DEP_START[$unit]))
+        deadline=$((SERVICE_LAST_STOP[$unit] + SERVICE_MAX_OFF[$unit] - SERVICE_DEP_START[$unit]))
+        index="${SERVICE_INDEX[$unit]}"
+
+        ((earliest == 0 || eligible < earliest)) && earliest="$eligible"
+        ((eligible <= now)) || continue
+
+        if [[ -z "$selected" ]] \
+            || ((deadline < selected_deadline)) \
+            || ((deadline == selected_deadline && index < selected_index)); then
+            selected="$unit"
+            selected_deadline="$deadline"
+            selected_index="$index"
+        fi
+    done
+
+    if [[ -n "$selected" ]]; then
+        ((now <= selected_deadline)) || warn "$selected exceeded its maximum-off dispatch deadline"
+        printf '%s|0\n' "$selected"
+    elif ((earliest > 0)); then
+        printf '|%d\n' "$((earliest > now ? earliest - now : 0))"
+    else
+        printf '|0\n'
+    fi
+}
+
+# ----- Fixed-time calendar calculations -----------------------------------
+
+local_date() {
+    date -d "@$1" '+%F'
+}
+
+local_weekday() {
+    date -d "@$1" '+%u'
+}
+
+epoch_for_date_time() {
+    date -d "$1 $2" '+%s'
+}
+
+monthly_date() {
+    local reference_date="$1" offset="$2" day="$3"
+    local base month candidate normalized
+
+    base="${reference_date:0:7}-01"
+    month="$(date -d "$base ${offset} month" '+%Y-%m' 2>/dev/null)" || return 1
+    printf -v candidate '%s-%02d' "$month" "$day"
+    normalized="$(date -d "$candidate" '+%F' 2>/dev/null)" || return 1
+    [[ "$normalized" == "$candidate" ]] || return 1
+    printf '%s\n' "$candidate"
+}
+
+# Most recent scheduled primary start at or before NOW.
+timed_recent_start() {
+    local unit="$1" now="$2" today candidate_date candidate current_day target days_back offset
+
+    today="$(local_date "$now")"
+    case "${TIMED_SCHEDULE[$unit]}" in
+        daily)
+            candidate="$(epoch_for_date_time "$today" "${TIMED_START[$unit]}")"
+            if ((candidate > now)); then
+                candidate_date="$(date -d "$today -1 day" '+%F')"
+                candidate="$(epoch_for_date_time "$candidate_date" "${TIMED_START[$unit]}")"
+            fi
+            printf '%s\n' "$candidate"
+            ;;
+        weekly)
+            current_day="$(local_weekday "$now")"
+            target="${TIMED_DAY[$unit]}"
+            days_back=$(((10#$current_day - target + 7) % 7))
+            candidate_date="$(date -d "$today -${days_back} days" '+%F')"
+            candidate="$(epoch_for_date_time "$candidate_date" "${TIMED_START[$unit]}")"
+            if ((candidate > now)); then
+                candidate_date="$(date -d "$candidate_date -7 days" '+%F')"
+                candidate="$(epoch_for_date_time "$candidate_date" "${TIMED_START[$unit]}")"
+            fi
+            printf '%s\n' "$candidate"
+            ;;
+        monthly)
+            for ((offset=0; offset>=-24; offset--)); do
+                candidate_date="$(monthly_date "$today" "$offset" "${TIMED_DAY[$unit]}")" || continue
+                candidate="$(epoch_for_date_time "$candidate_date" "${TIMED_START[$unit]}")"
+                ((candidate <= now)) || continue
+                printf '%s\n' "$candidate"
+                return 0
+            done
+            return 1
+            ;;
+    esac
+}
+
+# Next scheduled primary start strictly after NOW.
+timed_next_start() {
+    local unit="$1" now="$2" today candidate_date candidate current_day target days_ahead offset
+
+    today="$(local_date "$now")"
+    case "${TIMED_SCHEDULE[$unit]}" in
+        daily)
+            candidate="$(epoch_for_date_time "$today" "${TIMED_START[$unit]}")"
+            if ((candidate <= now)); then
+                candidate_date="$(date -d "$today +1 day" '+%F')"
+                candidate="$(epoch_for_date_time "$candidate_date" "${TIMED_START[$unit]}")"
+            fi
+            printf '%s\n' "$candidate"
+            ;;
+        weekly)
+            current_day="$(local_weekday "$now")"
+            target="${TIMED_DAY[$unit]}"
+            days_ahead=$(((target - 10#$current_day + 7) % 7))
+            candidate_date="$(date -d "$today +${days_ahead} days" '+%F')"
+            candidate="$(epoch_for_date_time "$candidate_date" "${TIMED_START[$unit]}")"
+            if ((candidate <= now)); then
+                candidate_date="$(date -d "$candidate_date +7 days" '+%F')"
+                candidate="$(epoch_for_date_time "$candidate_date" "${TIMED_START[$unit]}")"
+            fi
+            printf '%s\n' "$candidate"
+            ;;
+        monthly)
+            for ((offset=0; offset<=24; offset++)); do
+                candidate_date="$(monthly_date "$today" "$offset" "${TIMED_DAY[$unit]}")" || continue
+                candidate="$(epoch_for_date_time "$candidate_date" "${TIMED_START[$unit]}")"
+                ((candidate > now)) || continue
+                printf '%s\n' "$candidate"
+                return 0
+            done
+            return 1
+            ;;
+    esac
+}
+
+timed_window_end() {
+    local unit="$1" start_epoch="$2" start_date end_epoch end_date
+
+    start_date="$(local_date "$start_epoch")"
+    end_epoch="$(epoch_for_date_time "$start_date" "${TIMED_END[$unit]}")"
+    if ((end_epoch <= start_epoch)); then
+        end_date="$(date -d "$start_date +1 day" '+%F')"
+        end_epoch="$(epoch_for_date_time "$end_date" "${TIMED_END[$unit]}")"
+    fi
+    printf '%s\n' "$end_epoch"
+}
+
+# Print "start|end|dispatch" if UNIT currently owns or is warming up for a
+# fixed-time window. The next scheduled start is checked because dependency
+# warm-up begins before the primary start time.
+timed_window_for_now() {
+    local unit="$1" now="$2" start end dispatch
+
+    start="$(timed_recent_start "$unit" "$now")" || return 1
+    end="$(timed_window_end "$unit" "$start")"
+    dispatch=$((start - TIMED_DEP_START[$unit]))
+    if ((dispatch <= now && now < end)); then
+        printf '%s|%s|%s\n' "$start" "$end" "$dispatch"
+        return 0
+    fi
+
+    start="$(timed_next_start "$unit" "$now")" || return 1
+    end="$(timed_window_end "$unit" "$start")"
+    dispatch=$((start - TIMED_DEP_START[$unit]))
+    if ((dispatch <= now && now < end)); then
+        printf '%s|%s|%s\n' "$start" "$end" "$dispatch"
+        return 0
+    fi
+
+    return 1
+}
+
+# Return "unit|start|end|dispatch". When windows overlap, declaration order
+# wins. The lower-priority fixed service may run for the remaining portion of
+# its window after the first one ends, but primary services still never overlap.
+active_timed_service() {
+    local now="$1" unit window start end dispatch selected="" active_count=0
+
+    for unit in "${TIMED_UNITS[@]}"; do
+        window="$(timed_window_for_now "$unit" "$now")" || continue
+        IFS='|' read -r start end dispatch <<< "$window"
+        ((active_count += 1))
+        if [[ -z "$selected" ]]; then
+            selected="$unit|$start|$end|$dispatch"
+        fi
+    done
+
+    ((active_count <= 1)) || warn "multiple fixed-time windows overlap; the first declared service has priority"
+    [[ -n "$selected" ]] || return 1
+    printf '%s\n' "$selected"
+}
+
+# Earliest future dependency-dispatch boundary among fixed-time services.
+next_timed_dispatch_after() {
+    local now="$1" unit start dispatch earliest=0
+
+    for unit in "${TIMED_UNITS[@]}"; do
+        start="$(timed_next_start "$unit" "$now")" || continue
+        dispatch=$((start - TIMED_DEP_START[$unit]))
+        ((dispatch < now)) && dispatch="$now"
+        ((earliest == 0 || dispatch < earliest)) && earliest="$dispatch"
+    done
+
+    ((earliest > 0)) || return 1
+    printf '%s\n' "$earliest"
+}
+
+# Run one fixed-time lifecycle. Dependencies normally start at the dispatch
+# boundary and warm until the primary start time. If OctoSerat starts late in a
+# window, dependencies receive their configured warm-up before the primary is
+# started, provided time remains before the fixed end.
+run_timed_lifecycle() {
+    local unit="$1" start_epoch="$2" end_epoch="$3" now sleep_status=0
+
+    PRIMARY_STARTED=0
+    start_dependency_list "$unit" "${TIMED_DEPENDENCIES[$unit]}" || return 1
+
+    now="$(now_epoch)"
+    if ((now < start_epoch)); then
+        sleep_until_epoch "$start_epoch" || {
+            stop_current_lifecycle
+            return 1
+        }
+    elif ((TIMED_DEP_START[$unit] > 0)); then
+        if sleep_bounded "${TIMED_DEP_START[$unit]}" "$end_epoch"; then
+            :
+        else
+            sleep_status=$?
+            stop_current_lifecycle
+            ((sleep_status == 2)) && return 0
+            return 1
+        fi
+    fi
+
+    now="$(now_epoch)"
+    if ((now >= end_epoch)); then
+        stop_current_lifecycle
+        return 0
+    fi
+
+    if ! start_unit "$unit"; then
+        error "failed to start fixed-time primary $unit"
+        stop_current_lifecycle
+        return 1
+    fi
+    CURRENT_PRIMARY="$unit"
+    PRIMARY_STARTED=1
+
+    log "$unit owns the fixed-time slot until $(date -d "@$end_epoch" '+%Y-%m-%d %H:%M:%S')"
+    sleep_until_epoch "$end_epoch" || {
+        stop_current_lifecycle
+        return 1
+    }
+
+    if ! stop_unit "$unit"; then
+        error "failed to stop fixed-time primary $unit"
+        stop_current_lifecycle
+        return 1
+    fi
+    CURRENT_PRIMARY=""
+
+    sleep_for "${TIMED_DEP_STOP[$unit]}" || {
+        stop_current_lifecycle
+        return 1
+    }
+    stop_dependency_list "$unit"
+}
+
+print_schedule() {
+    local unit deps utilization whole decimals detail
+
+    printf '%s %s configuration is valid.\n' "$OCTOSERAT_NAME" "$OCTOSERAT_VERSION"
+
+    if ((${#SERVICE_UNITS[@]} > 0)); then
+        printf '\nInterval services\n'
+        printf '%-4s %-34s %8s %8s %8s %s\n' '#' 'Primary unit' 'Run' 'Off' 'Max off' 'Dependencies'
+        for unit in "${SERVICE_UNITS[@]}"; do
+            deps="${SERVICE_DEPENDENCIES[$unit]:--}"
+            printf '%-4s %-34s %8s %8s %8s %s\n' \
+                "$((SERVICE_INDEX[$unit] + 1))" "$unit" \
+                "${SERVICE_RUN[$unit]}s" "${SERVICE_OFF[$unit]}s" \
+                "${SERVICE_MAX_OFF[$unit]}s" "$deps"
+        done
+
+        utilization="$(schedule_utilization)"
+        whole=$((utilization / 10000))
+        decimals=$(((utilization % 10000) / 100))
+        printf 'Estimated interval-slot utilization: %d.%02d%%\n' "$whole" "$decimals"
+        printf 'Immediate interval startup service: %s\n' "${SERVICE_UNITS[0]}"
+    fi
+
+    if ((${#TIMED_UNITS[@]} > 0)); then
+        printf '\nFixed-time services\n'
+        printf '%-4s %-34s %-9s %-12s %-8s %-8s %s\n' '#' 'Primary unit' 'Schedule' 'Day' 'Start' 'End' 'Dependencies'
+        for unit in "${TIMED_UNITS[@]}"; do
+            case "${TIMED_SCHEDULE[$unit]}" in
+                daily) detail='-' ;;
+                weekly) detail="$(weekday_name "${TIMED_DAY[$unit]}")" ;;
+                monthly) detail="day ${TIMED_DAY[$unit]}" ;;
+            esac
+            deps="${TIMED_DEPENDENCIES[$unit]:--}"
+            printf '%-4s %-34s %-9s %-12s %-8s %-8s %s\n' \
+                "$((TIMED_INDEX[$unit] + 1))" "$unit" "${TIMED_SCHEDULE[$unit]}" \
+                "$detail" "${TIMED_START[$unit]}" "${TIMED_END[$unit]}" "$deps"
+        done
+        printf 'Fixed-time windows take priority over and pause interval rotation.\n'
+    fi
+}
+
+request_shutdown() {
+    SHUTDOWN_REQUESTED=1
+}
+
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    stop_current_lifecycle || true
+    exit "$status"
+}
+
+minimum_wait() {
+    local first="$1" second="$2"
+
+    if ((first <= 0)); then
+        printf '%s\n' "$second"
+    elif ((second <= 0)); then
+        printf '%s\n' "$first"
+    elif ((first < second)); then
+        printf '%s\n' "$first"
+    else
+        printf '%s\n' "$second"
+    fi
+}
+
+run_scheduler() {
+    local cycle_limit="$1" now next wait completed=0
+    local timed_info timed_unit timed_start timed_end timed_dispatch
+    local next_dispatch=0 interval_status first_interval_pending=1 sleep_seconds
+
+    acquire_lock
+    now="$(now_epoch)"
+    initialize_schedule "$now"
+    normalize_units
+
+    while ((SHUTDOWN_REQUESTED == 0)); do
+        ((cycle_limit == 0 || completed < cycle_limit)) || break
+        now="$(now_epoch)"
+
+        # Fixed-time windows always own the slot before interval work is chosen.
+        if timed_info="$(active_timed_service "$now")"; then
+            IFS='|' read -r timed_unit timed_start timed_end timed_dispatch <<< "$timed_info"
+            log "fixed-time service selected: $timed_unit"
+            run_timed_lifecycle "$timed_unit" "$timed_start" "$timed_end" || {
+                ((SHUTDOWN_REQUESTED == 1)) && break
+                return 1
+            }
+            ((PRIMARY_STARTED == 1)) && ((completed += 1))
+            continue
+        fi
+
+        next_dispatch=0
+        next_dispatch="$(next_timed_dispatch_after "$now")" || next_dispatch=0
+
+        # Preserve the established startup rule for interval services.
+        if ((first_interval_pending == 1 && ${#SERVICE_UNITS[@]} > 0)); then
+            next="${SERVICE_UNITS[0]}"
+            wait=0
+            first_interval_pending=0
+            log "starting first configured interval service immediately: $next"
+        else
+            first_interval_pending=0
+            IFS='|' read -r next wait < <(select_next_service "$now")
+        fi
+
+        if [[ -z "$next" ]]; then
+            if ((next_dispatch > 0)); then
+                sleep_seconds=$((next_dispatch > now ? next_dispatch - now : 0))
+                sleep_seconds="$(minimum_wait "$wait" "$sleep_seconds")"
+            else
+                sleep_seconds="$wait"
+            fi
+
+            if ((sleep_seconds <= 0)); then
+                # No interval service and no fixed schedule would make the
+                # configuration invalid, so this is only a clock-boundary race.
+                sleep_seconds=1
+            fi
+            log "nothing is eligible; waiting $sleep_seconds seconds"
+            sleep_for "$sleep_seconds" || break
+            continue
+        fi
+
+        log "selected interval service: $next"
+        if run_interval_lifecycle "$next" "$next_dispatch"; then
+            interval_status=0
+        else
+            interval_status=$?
+        fi
+
+        case "$interval_status" in
+            0|2)
+                ((PRIMARY_STARTED == 1)) && ((completed += 1))
+                ;;
+            *)
+                ((SHUTDOWN_REQUESTED == 1)) && break
+                return 1
+                ;;
+        esac
+    done
+}
+
+main() {
+    local check_only=0 cycle_limit=0
+
+    while (($# > 0)); do
+        case "$1" in
+            --config)
+                (($# >= 2)) || die "--config requires a file"
+                CONFIG_FILE="$2"
+                shift 2
+                ;;
+            --check)
+                check_only=1
+                shift
+                ;;
+            --once)
+                cycle_limit=1
+                shift
+                ;;
+            --cycles)
+                (($# >= 2)) || die "--cycles requires a positive integer"
+                [[ "$2" =~ ^[1-9][0-9]*$ ]] || die "--cycles requires a positive integer"
+                cycle_limit="$2"
+                shift 2
+                ;;
+            --version)
+                printf '%s %s\n' "$OCTOSERAT_NAME" "$OCTOSERAT_VERSION"
+                return 0
+                ;;
+            -h|--help)
+                usage
+                return 0
+                ;;
+            *) die "unknown option: $1" ;;
+        esac
+    done
+
+    load_configuration "$CONFIG_FILE" || return 1
+    if ((check_only == 1)); then
+        print_schedule
+        return 0
+    fi
+
+    trap request_shutdown INT TERM
+    trap cleanup EXIT
+    run_scheduler "$cycle_limit"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

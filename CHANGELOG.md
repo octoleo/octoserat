@@ -1,0 +1,51 @@
+# Changelog
+
+## 2.2.0 - 2026-07-11
+
+- Replaced the top-level `install.sh` entry point with `octoserat.sh`.
+- Moved the scheduler runtime source to `src/octoserat`.
+- Moved the user unit to `systemd/octoserat.service` and the example config to `config/octoserat.conf.example`.
+- Added SHA-256 verification before staging, after staging, and after atomic runtime installation.
+- Added `%h/.local/share/doc/octoserat/SHA256SUMS.installed` as an installed-file manifest.
+- Made every successful manager run verify and refresh the installed runtime even when configuration is unchanged.
+- Added automatic restart of an already-active OctoSerat user service when runtime, unit, or configuration content changes.
+- Kept inactive OctoSerat services inactive during installation and update.
+- Added `--uninstall` and `--uninstall --yes` for complete user-space removal.
+- Added tests for stale-runtime replacement, hash verification, active-service restart, unchanged-runtime behavior, uninstall, and the new repository layout.
+
+## 2.1.1 - 2026-07-11
+
+- Changed the existing-config installer flow to ask separately whether current services should be edited and whether more services should be added.
+- Added field-by-field editing of existing interval and fixed-time services with every current value offered as the default.
+- Kept declaration order while editing and retained unchanged values by pressing Enter.
+- Allowed existing service types, units, schedules, dependencies, and timing values to be changed without rebuilding the whole configuration.
+- Added `-` as an explicit way to remove an existing dependency list during editing.
+- Changed `--reconfigure` to edit the current configuration instead of replacing it.
+- Preserved the installed config exactly when both editing and adding are declined.
+- Expanded installer tests for interval defaults, fixed-time defaults, edit-then-add, and non-destructive reconfiguration.
+
+## 2.1.0 - 2026-07-11
+
+- Added fixed-time service windows with daily, weekly, and monthly recurrence.
+- Added fixed windows that cross midnight.
+- Added monthly date handling that skips months without the configured day.
+- Added fixed-time priority and interval preemption at dependency-dispatch time.
+- Added fixed-time dependency warm-up and shutdown lifecycle support.
+- Added support for fixed-time-only configurations.
+- Updated the installer to distinguish interval and fixed-time services.
+- Updated rerun behavior so existing configs can be extended safely.
+- Added timestamped config backups before appending or reconfiguring.
+- Expanded the Bash test suite for calendar, preemption, update, and installer behavior.
+
+## 2.0.0 - 2026-07-11
+
+- Rebuilt OctoSerat as a Bash-only scheduler.
+- Removed the Python runtime and TOML parser requirement.
+- Added a shell-native declarative configuration format.
+- Retained strict `systemctl --user` and user-local `%h` paths.
+- Added deterministic first-service startup and single-service operation.
+- Added optional ordered dependencies with warm-up and shutdown delays.
+- Added deadline-based selection using integer arithmetic.
+- Added an interactive first-install configuration wizard.
+- Added Bash-only unit and integration tests.
+- Added GitHub Actions validation for pull requests targeting `master`.
