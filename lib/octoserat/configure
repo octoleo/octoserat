@@ -4,11 +4,10 @@
 set -Eeuo pipefail
 shopt -s extglob
 
-readonly COMMAND=$1 ACTION=$2
-shift 2
+readonly COMMAND=$1
+shift
 readonly CONFIG_DIR="${HOME}/.config/octoserat"
 readonly INSTALLED_CONFIG="${CONFIG_DIR}/octoserat.conf"
-readonly RUNTIME_DIR="${HOME}/.local/state/octoserat"
 
 RECONFIGURE=0
 NON_INTERACTIVE=0
@@ -688,9 +687,6 @@ parse_manager_arguments() {
                 NON_INTERACTIVE=1
                 shift
                 ;;
-            --uninstall)
-                fail "use 'systemctl --user disable --now octoserat.service' and 'sudo apt remove octoserat'; private schedules are preserved"
-                ;;
             --version)
                 exec "$COMMAND" --version
                 ;;
@@ -763,93 +759,9 @@ select_configuration() {
     SELECTED_CONFIG="$temp_config"
 }
 
-# A legacy copy in ~/.local/bin or ~/.config/systemd/user takes precedence
-# over the package. Move only regular files recorded by the old installer.
-# Keep user overrides, documentation, state, and the schedule untouched.
-migrate_legacy() {
-    local prefix=${COMMAND%/*/*}
-    local vendor="$prefix/lib/systemd/user/octoserat.service"
-    local unit="$HOME/.config/systemd/user/octoserat.service"
-    local command="$HOME/.local/bin/octoserat"
-    local enabled="$HOME/.config/systemd/user/default.target.wants/octoserat.service"
-    local manifest="$HOME/.local/share/doc/octoserat/SHA256SUMS.installed"
-    local file sum backup old_target="" active=0 reload=0 failed=0
-    local -a legacy=()
-
-    for file in "$command" "$unit"; do
-        [[ -e "$file" || -L "$file" ]] || continue
-        [[ -f "$file" && ! -L "$file" && -f "$manifest" ]] || \
-            fail "cannot identify $file as a standalone installation; inspect and move it manually"
-        sum=$(sha256sum < "$file")
-        grep -Fqx -- "${sum%% *}  ${file#"$HOME/"}" "$manifest" || \
-            fail "modified or unrecorded file: $file; inspect and move it manually"
-        legacy+=("$file")
-    done
-
-    if ((${#legacy[@]} == 0)); then
-        log "No legacy command or user unit to migrate."
-        return
-    fi
-    [[ -f "$vendor" ]] || fail "install the package and run /usr/bin/octoserat migrate"
-    if [[ -L "$enabled" ]]; then
-        case "$(realpath -m -- "$enabled")" in
-            "$unit") old_target=$(readlink -- "$enabled") ;;
-            "$vendor") ;;
-            *) fail "custom enablement link at $enabled; inspect it before migrating" ;;
-        esac
-    elif [[ -e "$enabled" ]]; then
-        fail "unexpected file at $enabled; inspect it before migrating"
-    fi
-    if [[ -e "$unit" || -n "$old_target" ]]; then
-        reload=1
-        systemctl --user show-environment >/dev/null || fail "log into your systemd user session to migrate"
-        if systemctl --user is-active --quiet octoserat.service; then active=1; fi
-    fi
-
-    install -d -m 0700 "$RUNTIME_DIR"
-    backup=$(mktemp -d "$RUNTIME_DIR/legacy-$(date +%Y%m%d-%H%M%S).XXXXXXXX")
-    for file in "${legacy[@]}"; do cp -p -- "$file" "$backup/"; done
-    log "Saved original files in $backup"
-
-    # Retain old files until all backups exist. Restore the originals if
-    # reloading the vendor unit or restarting an existing service fails.
-    if [[ -n "$old_target" ]]; then ln -sfnT -- "$vendor" "$enabled"; fi
-    rm -- "${legacy[@]}" || failed=1
-    if ((reload && !failed)); then
-        systemctl --user daemon-reload || failed=1
-        if ((active && !failed)); then
-            systemctl --user try-restart octoserat.service || failed=1
-        fi
-    fi
-    if ((failed)); then
-        for file in "${legacy[@]}"; do cp -p -- "$backup/${file##*/}" "$file"; done
-        if [[ -n "$old_target" ]]; then ln -sfnT -- "$old_target" "$enabled"; fi
-        if ((reload)); then
-            systemctl --user daemon-reload || true
-            if ((active == 1)); then systemctl --user restart octoserat.service || true; fi
-        fi
-        fail "migration failed; restored original files from $backup. Check the user service status."
-    fi
-    log "Migration complete. Run 'hash -r' in Bash to refresh the command path."
-}
-
 main() {
-    if [[ "$ACTION" == migrate ]]; then
-        if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-            printf '%s\n' 'Usage: /usr/bin/octoserat migrate' 'Migrate the legacy command and user unit. Your schedule stays in place.'
-            return
-        fi
-        (($# == 0)) || fail "usage: /usr/bin/octoserat migrate"
-        ensure_not_root
-        migrate_legacy
-        return
-    fi
     parse_manager_arguments "$@"
     ensure_not_root
-    if [[ -e "$HOME/.local/bin/octoserat" || -L "$HOME/.local/bin/octoserat" ||
-          -e "$HOME/.config/systemd/user/octoserat.service" || -L "$HOME/.config/systemd/user/octoserat.service" ]]; then
-        log "A local command or user unit may override the package. Use '/usr/bin/octoserat migrate' for a standalone installation."
-    fi
     select_configuration
     if ((CONFIG_CHANGED == 0)); then
         "$COMMAND" --config "$SELECTED_CONFIG" --check || fail "configuration validation failed"

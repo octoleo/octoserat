@@ -2,8 +2,8 @@
 set -eu
 # An offline root has no running user managers of its own.
 [[ ${DPKG_ROOT:-/} == / ]] || exit 0
-# An upgrade must not interrupt a run. During removal stop only the packaged
-# service. A legacy unit in a user's home can have the very same unit name.
+# Leave active schedules uninterrupted on upgrade. During removal, stop only
+# instances loaded from the package-owned unit file.
 [[ $1 == remove && -d /run/systemd/system ]] || exit 0
 result=0
 if [[ -x /usr/sbin/policy-rc.d ]]; then

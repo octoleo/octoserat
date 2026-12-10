@@ -14,7 +14,7 @@ readonly TEST_FILES=(
 printf 'OctoSerat Bash test suite\n'
 printf 'Bash: %s\n\n' "${BASH_VERSION}"
 
-for script in "${ROOT_DIR}/src/octoserat" "${ROOT_DIR}/octoserat.sh" "${TEST_DIR}"/*.sh; do
+for script in "${ROOT_DIR}/src/octoserat" "${ROOT_DIR}/lib/octoserat/configure" "${TEST_DIR}"/*.sh; do
     bash -n "$script"
 done
 

@@ -1,4 +1,4 @@
-.TH OCTOSERAT 1 "2026-12-10" "OctoSerat 3.0.0" "User Commands"
+.TH OCTOSERAT 1 "2026-12-10" "OctoSerat 3.0.1" "User Commands"
 .SH NAME
 octoserat \- schedule systemd user services in one exclusive execution slot
 .SH SYNOPSIS
@@ -11,8 +11,6 @@ octoserat \- schedule systemd user services in one exclusive execution slot
 .B octoserat configure
 .RB [ \-\-config
 .IR file " | " \-\-reconfigure " | " \-\-non-interactive ]
-.br
-.B octoserat migrate
 .br
 .B octoserat
 .RB [ \-h " | " \-\-help " | " \-\-version ]
@@ -59,11 +57,6 @@ Validate and preserve the existing default schedule without prompting.
 An absent schedule is an error. Supply an input file with
 .B configure \-\-config
 to initialize a schedule noninteractively.
-.TP
-.B migrate
-Switch an installation made by the old per-user installer to the packaged
-command and user unit. See
-.BR MIGRATION .
 .SH OPTIONS
 .TP
 .BI "\-\-config " file
@@ -86,9 +79,7 @@ A primary that started and was interrupted by a timed takeover counts.
 .BR \-h ", " \-\-help
 Display command help. Use
 .B octoserat configure \-\-help
-or
-.B octoserat migrate \-\-help
-for the corresponding subcommand.
+for configuration options.
 .TP
 .B \-\-version
 Print the version and exit.
@@ -223,25 +214,6 @@ octoserat \-\-config "$demo/schedule.conf" \-\-once
 Projects can ship a standard systemd user unit and a declaration for owners
 to append to their own schedule. Keep the units visible to the service
 owner and leave their activation to that account's scheduler.
-.SH MIGRATION
-After installing the APT package, bypass any old executable in
-.I ~/.local/bin
-by invoking the packaged command by absolute path, once per affected user.
-.PP
-.EX
-/usr/bin/octoserat migrate
-hash \-r
-command \-v octoserat
-octoserat \-\-check
-systemctl \-\-user cat octoserat.service
-.EE
-.PP
-Migration recognizes the previous installer files by their recorded hashes.
-It backs up the old command and unit, preserves the private schedule and
-enablement, and restarts an active service to use the packaged unit.
-Choose a suitable point to interrupt a running cycle. Review any unrecognized
-or modified files manually. The old installer's uninstall operation deletes
-user configuration and should not be used for migration.
 .SH PACKAGE REMOVAL
 Each user who wants permanent deactivation should first run
 .BR "systemctl \-\-user disable \-\-now octoserat.service" .
@@ -257,8 +229,7 @@ Default trusted schedule. The configuration manager stores private backups
 in the same directory.
 .TP
 .I ~/.local/state/octoserat/daemon.lock
-Default scheduler lock. Migration backups are in sibling directories named
-.IR legacy-* .
+Default scheduler lock.
 .TP
 .I /usr/lib/systemd/user/octoserat.service
 Packaged unit for the systemd user manager.

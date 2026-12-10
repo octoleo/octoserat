@@ -62,14 +62,11 @@ ctl set-environment HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
 as_user systemd-run --user --wait --pipe --quiet /usr/bin/systemctl --user show-environment > "$work/manager-environment"
 grep -Fxq "XDG_RUNTIME_DIR=/run/user/$uid" "$work/manager-environment"
 
-# There was no previous APT release. Exercise dpkg's real upgrade path with a
-# local pre-release version of these files, then install the unmodified artifact.
-dpkg-deb -R "$deb" "$work/previous"
-sed -i "s/^Version:.*/Version: $version~ci/" "$work/previous/DEBIAN/control"
-dpkg-deb --root-owner-group -b "$work/previous" "$work/previous.deb"
+# First test a clean install and a rotation using the exact candidate artifact.
 chmod 0755 "$work"
-apt-get -qy install "$work/previous.deb"
-[[ $(dpkg-query -W -f='${Version}' octoserat) == "$version~ci" ]]
+install -m 0644 "$deb" "$work/release.deb"
+apt-get -qy install "$work/release.deb"
+[[ $(dpkg-query -W -f='${Version}' octoserat) == "$version" ]]
 [[ $(as_user bash -c 'command -v octoserat') == /usr/bin/octoserat ]]
 unit=octoserat.service
 ctl daemon-reload
@@ -140,6 +137,27 @@ as_user timeout 30 octoserat --cycles 2
 expected=$'start-helper\nstart-first\nstop-first\nstop-helper\nstart-second\nstop-second'
 [[ $(cat "$home/events") == "$expected" ]] || die "unexpected service rotation: $(cat "$home/events")"
 
+apt-get -qy purge octoserat
+cmp "$home/project.conf" "$config"
+
+# Exercise a real upgrade from the most recent published version below this
+# candidate. Selecting a strictly older version also permits release reruns.
+bash scripts/configure-vdm-apt.sh
+apt-get -q -o APT::Update::Error-Mode=any update
+source_url=${VDM_PACKAGES_URL:-https://get.vastdevelopmentmethod.com}
+source_url=${source_url%/}/api/packages/octoleo/debian
+previous=
+while read -r available; do
+    if dpkg --compare-versions "$available" lt "$version"; then
+        previous=$available
+        break
+    fi
+done < <(apt-cache madison octoserat | awk -v url="$source_url" '$5 == url {print $3}' | sort -Vu -r)
+[[ -n $previous ]] || die "no earlier release of octoserat in $source_url"
+apt-get -qy install "octoserat=$previous"
+[[ $(dpkg-query -W -f='${Version}' octoserat) == "$previous" ]]
+[[ $(as_user octoserat --version) == "OctoSerat $previous" ]]
+
 # Configure a currently active fixed-time window. No interval may run while
 # the clock service owns the slot; keep it active during upgrade and removal.
 start=$(date -d '10 minutes ago' +%H:%M)
@@ -158,14 +176,24 @@ done
 ctl is-active --quiet clock.service
 [[ $(cat "$home/events") == start-clock ]] || die "interval ran during the fixed-time window"
 
-# Never substitute the fixture for the .deb that gets uploaded to the feed.
-install -m 0644 "$deb" "$work/release.deb"
+scheduler_pid=$(ctl show -P MainPID "$unit")
+clock_invocation=$(ctl show -P InvocationID clock.service)
+[[ $scheduler_pid =~ ^[1-9][0-9]*$ && $clock_invocation =~ ^[0-9a-f]{32}$ ]]
+ctl is-enabled --quiet "$unit"
+printf 'Upgrading the running scheduler from signed OctoLeo APT release %s to %s.\n' "$previous" "$version"
 apt-get -qy install "$work/release.deb"
+# Compare installed checksums to the candidate even if that version also
+# exists in the public feed during a rerun.
+dpkg-deb --ctrl-tarfile "$work/release.deb" | tar -xOf - ./md5sums | cmp - /var/lib/dpkg/info/octoserat.md5sums
 [[ $(dpkg-query -W -f='${Version}' octoserat) == "$version" ]]
 [[ $(as_user octoserat --version) == "OctoSerat $version" ]]
 cmp "$home/project.conf" "$config"
+as_user octoserat --check
+ctl is-enabled --quiet "$unit"
 ctl is-active --quiet "$unit"
 ctl is-active --quiet clock.service
+[[ $(ctl show -P MainPID "$unit") == "$scheduler_pid" ]] || die "upgrade restarted the scheduler"
+[[ $(ctl show -P InvocationID clock.service) == "$clock_invocation" ]] || die "upgrade restarted the managed unit"
 [[ $(cat "$home/events") == start-clock ]] || die "upgrading interrupted the active window"
 
 apt-get -qy remove octoserat
@@ -177,6 +205,4 @@ if ctl is-active --quiet "$unit"; then die "removed scheduler is still running";
 cmp "$home/project.conf" "$config"
 apt-get -qy purge octoserat
 cmp "$home/project.conf" "$config"
-printf 'APT lifecycle and systemd user scheduling passed for %s.\n' "$version"
-
-bash tests/test-legacy-migration.sh "$deb" "$user"
+printf 'APT install, live upgrade %s -> %s, removal, and purge passed.\n' "$previous" "$version"
