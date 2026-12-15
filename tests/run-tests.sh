@@ -7,6 +7,7 @@ readonly ROOT_DIR="$(cd -- "${TEST_DIR}/.." && pwd)"
 readonly TEST_FILES=(
     "${TEST_DIR}/test_config.sh"
     "${TEST_DIR}/test_scheduler.sh"
+    "${TEST_DIR}/test_triggers.sh"
     "${TEST_DIR}/test_cli.sh"
     "${TEST_DIR}/test_manager.sh"
     "${TEST_DIR}/test_commands.sh"

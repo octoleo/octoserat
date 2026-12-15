@@ -11,6 +11,9 @@ Usage: octoserat add --unit NAME.service [timing and dependency options]
 
 Interval:    --run DURATION --off DURATION [--max-off DURATION]
 Fixed time:  --schedule daily|weekly|monthly [--day DAY] --start TIME --end TIME
+Trigger:     [--schedule daily|weekly|monthly] [--day DAY] --trigger TIME
+Triggers default to daily on add. Update a fixed window with --trigger,
+or supply both --start and --end to change a trigger into a window.
 Options:     --dependencies "a.service b.service" [--dependency-startup DURATION]
              [--dependency-shutdown DURATION]
 Use local HH:MM or HH:MM:SS and whole seconds or s/m/h/d durations.
@@ -30,8 +33,12 @@ print_entry() {
         if [[ ${EDIT_KIND[i]} == interval ]]; then
             printf '"run":"%s","off":"%s","max_off":"%s",' "${EDIT_RUN[i]}" "${EDIT_OFF[i]}" "${EDIT_MAX_OFF[i]}"
         else
-            printf '"schedule":"%s","day":"%s","start":"%s","end":"%s",' \
-                "${EDIT_SCHEDULE[i]}" "${EDIT_DAY[i]}" "${EDIT_START[i]}" "${EDIT_END[i]}"
+            printf '"schedule":"%s","day":"%s",' "${EDIT_SCHEDULE[i]}" "${EDIT_DAY[i]}"
+            if [[ -z ${EDIT_END[i]} ]]; then
+                printf '"trigger":"%s",' "${EDIT_START[i]}"
+            else
+                printf '"start":"%s","end":"%s",' "${EDIT_START[i]}" "${EDIT_END[i]}"
+            fi
         fi
         printf '"dependency_startup":"%s","dependency_shutdown":"%s","dependencies":[' \
             "${EDIT_DEP_START[i]}" "${EDIT_DEP_STOP[i]}"
@@ -45,7 +52,12 @@ print_entry() {
         if [[ ${EDIT_KIND[i]} == interval ]]; then
             printf 'interval run=%s off=%s max-off=%s' "${EDIT_RUN[i]}" "${EDIT_OFF[i]}" "${EDIT_MAX_OFF[i]}"
         else
-            printf '%s%s %s–%s' "${EDIT_SCHEDULE[i]}" "${EDIT_DAY[i]:+ ${EDIT_DAY[i]}}" "${EDIT_START[i]}" "${EDIT_END[i]}"
+            printf '%s%s ' "${EDIT_SCHEDULE[i]}" "${EDIT_DAY[i]:+ ${EDIT_DAY[i]}}"
+            if [[ -z ${EDIT_END[i]} ]]; then
+                printf 'trigger %s' "${EDIT_START[i]}"
+            else
+                printf '%s–%s' "${EDIT_START[i]}" "${EDIT_END[i]}"
+            fi
         fi
         if [[ -n ${EDIT_DEPENDENCIES[i]} ]]; then
             printf ' helpers=%s startup=%s shutdown=%s' "${EDIT_DEPENDENCIES[i]}" "${EDIT_DEP_START[i]}" "${EDIT_DEP_STOP[i]}"
@@ -122,8 +134,9 @@ render_change() {
         startup=${EDIT_DEP_START[idx]}
         shutdown=${EDIT_DEP_STOP[idx]}
         if ((EDIT_DISABLED[idx])); then declaration_prefix='octoserat_disabled '; fi
-    elif [[ -n ${opts[schedule]+x} ]]; then
+    elif [[ -v 'opts[schedule]' || -v 'opts[trigger]' ]]; then
         kind=timed
+        schedule=daily
     fi
     case "$action" in
         disable) declaration_prefix='octoserat_disabled ' ;;
@@ -140,8 +153,8 @@ render_change() {
         fail "dependency timing requires at least one dependency"
     fi
     if [[ $kind == interval ]]; then
-        [[ -z ${opts[schedule]+x}${opts[start]+x}${opts[end]+x}${opts[day]+x} ]] ||
-            fail "use --schedule for a fixed service and do not mix timing modes"
+        [[ -z ${opts[schedule]+x}${opts[start]+x}${opts[end]+x}${opts[trigger]+x}${opts[day]+x} ]] ||
+            fail "cannot mix interval and fixed-time options"
         run=${opts[run]-$run}
         off=${opts[off]-$off}
         max_off=${opts[max-off]-${max_off:-$off}}
@@ -152,9 +165,18 @@ render_change() {
         schedule=${opts[schedule]-$schedule}
         if [[ ${schedule,,} == daily ]]; then day=''; fi
         day=${opts[day]-$day}
-        start=${opts[start]-$start}
-        end=${opts[end]-$end}
-        [[ -n $start && -n $end ]] || fail "a fixed window requires --start and --end"
+        if [[ -v 'opts[trigger]' ]]; then
+            [[ ! -v 'opts[start]' && ! -v 'opts[end]' ]] || fail "cannot mix --trigger with --start or --end"
+            start=${opts[trigger]}
+            end=''
+        elif [[ $action == add || -v 'opts[start]' || -v 'opts[end]' ]]; then
+            # Only existing windows allow partial edits. A trigger's time
+            # cannot silently become the start of a new window.
+            if [[ -z $end ]]; then start=''; fi
+            start=${opts[start]-$start}
+            end=${opts[end]-$end}
+            [[ -n $start && -n $end ]] || fail "use --trigger or supply both --start and --end"
+        fi
         append_timed_config "$output" "$unit" "$schedule" "$day" "$start" "$end" "$deps" "$startup" "$shutdown"
     fi
 }
@@ -169,7 +191,7 @@ manage_schedule() {
             --help|-h) command_help; return 0 ;;
             --json) ((change == 0)) || fail "--json requires list or show"; json=1; shift ;;
             --dry-run) ((change)) || fail "--dry-run requires a change"; dry=1; shift ;;
-            --unit|--schedule|--day|--start|--end|--run|--off|--max-off|--dependencies|--dependency-startup|--dependency-shutdown)
+            --unit|--schedule|--day|--trigger|--start|--end|--run|--off|--max-off|--dependencies|--dependency-startup|--dependency-shutdown)
                 key=${1#--}
                 [[ -n ${2:-} && $2 != --* ]] || fail "$1 needs a value"
                 [[ $action == add || $action == update || $key == unit ]] || fail "$action does not take $1"

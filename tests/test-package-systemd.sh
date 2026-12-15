@@ -88,6 +88,14 @@ ExecStart=/bin/sh -c 'echo start-$name >> %h/events'
 ExecStop=/bin/sh -c 'echo stop-$name >> %h/events'
 UNIT
 done
+# Like Octork, this unit runs one local command and exits on its own. The
+# timestamps belong to the service, independently of the scheduler's logs.
+as_user tee "$unitdir/pulse.service" >/dev/null <<'UNIT'
+[Service]
+Type=exec
+ExecStart=/bin/sh -ec 'date +%%s >> %h/pulse.log; sleep 1; date +%%s >> %h/pulse.log'
+Restart=no
+UNIT
 ctl daemon-reload
 config=$home/.config/octoserat/octoserat.conf
 # Direct commands operate on the disposable account's real schedule. Use a
@@ -136,6 +144,34 @@ as_user octoserat show --unit clock.service --json | jq -e --arg start "$start" 
 as_user octoserat --check
 ctl stop "$unit"
 [[ ! -e $home/events ]] || die "a future window unexpectedly started a demo service"
+
+# The only other entry is a window ten minutes away. A single cycle must
+# return promptly after the service exits, without waiting out the grace time.
+due=$(( $(date +%s) + 5 ))
+trigger=$(date -u -d "@$due" +%T)
+as_user octoserat add --unit pulse.service --schedule daily --trigger "$trigger"
+as_user octoserat --check
+as_user timeout --kill-after=5s 20s octoserat --once
+released=$(date +%s)
+mapfile -t pulse < "$home/pulse.log"
+(( ${#pulse[@]} == 2 )) || die "expected exactly one complete trigger"
+(( pulse[0] >= due && pulse[1] > pulse[0] )) || die "trigger fired early or service did not finish"
+(( released - pulse[1] <= 5 )) || die "completed trigger held the scheduler slot"
+[[ $(ctl show -P ActiveState pulse.service) == inactive ]]
+
+# The foreground process has exited. Start the packaged scheduler and then
+# restart it while this same occurrence is still eligible for late delivery.
+ctl start "$unit"
+sleep 2
+ctl is-active --quiet "$unit"
+ctl restart "$unit"
+sleep 2
+ctl is-active --quiet "$unit"
+(( $(date +%s) < due + 60 )) || die "restart test missed the trigger grace period"
+ctl stop "$unit"
+[[ $(wc -l < "$home/pulse.log") == 2 ]] || die "scheduler startup replayed a completed trigger"
+[[ ! -e $home/events ]] || die "a future window ran alongside the trigger"
+printf 'One trigger completed, released the slot and survived scheduler restart without replay.\n'
 
 write_schedule() { as_user tee "$home/project.conf" >/dev/null; }
 configure() { as_user octoserat configure --config "$home/project.conf"; }

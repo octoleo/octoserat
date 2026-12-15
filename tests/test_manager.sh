@@ -154,6 +154,55 @@ test_interactive_monthly_fixed_service() {
     assert_contains "$content" '--day 31'
 }
 
+test_interactive_trigger() {
+    local home_dir config content
+    home_dir="$(mktemp -d)"
+    trap 'rm -rf "$home_dir"' RETURN
+
+    # A trigger asks for one local time, even after a window in the same wizard.
+    run_manager "$home_dir" $'2\nwindow.service\n1\n10:00\n11:00\n\ny\n3\njob.service\n2\nFriday\n03:15:30\nhelper.service\n1s\n2s\nn\n' >/dev/null
+    config="${home_dir}/.config/octoserat/octoserat.conf"
+    content="$(<"$config")"
+    assert_contains "$content" '--trigger 03:15:30'
+    assert_contains "$content" '--schedule weekly'
+    assert_contains "$content" '--day Friday'
+    assert_contains "$content" '--dependency-shutdown 2s'
+    assert_eq 1 "$(grep -c -- '--end' "$config")"
+    assert_eq 1 "$(grep -c -- '--start' "$config")"
+}
+
+test_edit_disabled_trigger() {
+    local home_dir config content
+    home_dir="$(mktemp -d)"
+    trap 'rm -rf "$home_dir"' RETURN
+    printf '%s\n' 'octoserat_disabled octoserat_timed_service --unit job.service --schedule monthly --day 5 --trigger 02:00' > "$home_dir/input.conf"
+    run_manager "$home_dir" '' --config "$home_dir/input.conf" >/dev/null
+    config="${home_dir}/.config/octoserat/octoserat.conf"
+    # Cancel after choosing a new time, before the dependencies prompt.
+    if run_manager "$home_dir" $'y\n\n\n\n\n04:30\n' >/dev/null 2>&1; then
+        fail "accepted incomplete trigger wizard input"
+    fi
+    cmp "$config" "$home_dir/input.conf"
+    run_manager "$home_dir" $'y\n\n\n\n\n\n\nn\n' >/dev/null
+    content="$(<"$config")"
+    assert_contains "$content" 'octoserat_disabled octoserat_timed_service'
+    assert_contains "$content" '--schedule monthly'
+    assert_contains "$content" '--day 5'
+    assert_contains "$content" '--trigger 02:00'
+    assert_not_contains "$content" '--start'
+    assert_not_contains "$content" '--end'
+    # The same time with seconds must prompt again for the end.
+    run_manager "$home_dir" $'y\n2\n\n\n\n\n02:00:00\n03:00\n\nn\n' >/dev/null
+    content="$(<"$config")"
+    assert_contains "$content" '--start 02:00'
+    assert_contains "$content" '--end 03:00'
+    assert_not_contains "$content" '--trigger'
+    run_manager "$home_dir" $'y\n3\n\n\n\n04:30\n\nn\n' >/dev/null
+    content="$(<"$config")"
+    assert_contains "$content" '--trigger 04:30'
+    assert_not_contains "$content" '--end'
+}
+
 test_existing_config_can_append_service() {
     local home_dir supplied installed content backup_count
     home_dir="$(mktemp -d)"
@@ -439,6 +488,8 @@ run_test "interactive loop adds services" test_interactive_loop_adds_multiple_se
 run_test "interactive daily fixed" test_interactive_daily_fixed_service
 run_test "interactive weekly fixed" test_interactive_weekly_fixed_service
 run_test "interactive monthly fixed" test_interactive_monthly_fixed_service
+run_test "interactive trigger asks for a single time" test_interactive_trigger
+run_test "editing, cancelling and converting disabled triggers in the wizard" test_edit_disabled_trigger
 run_test "existing config appends service" test_existing_config_can_append_service
 run_test "existing config preserved interactively" test_existing_config_can_be_preserved_interactively
 run_test "existing interval defaults preserved during edit" test_existing_interval_values_are_edit_defaults
