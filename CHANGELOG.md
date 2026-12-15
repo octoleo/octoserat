@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.2.0 (2026-12-15)
+
+- Add recurring `--trigger` times for jobs that exit on their own. Choose option 3 in the wizard or use `octoserat add --unit report.service --trigger 03:00` for a daily job.
+- Support daily, weekly and monthly triggers with dependency warm-up and shutdown delays. Release the slot after local completion and cleanup. Existing fixed windows retain their full duration.
+- Record each scheduled start attempt before calling systemd. Skip triggers that are at least 60 seconds late and avoid repeat attempts after a restart.
+- Switch between triggers and windows with `update`. Include triggers in JSON output, the manual and Bash completion.
+
 ## 3.1.0 (2026-12-15)
 
 - Manage individual schedule entries with `add`, `update`, `remove`, `enable` and `disable`. Preview changes with `--dry-run`.

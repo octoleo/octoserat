@@ -61,7 +61,7 @@ usage() {
     cat <<'EOF_USAGE'
 Usage: octoserat configure [OPTIONS]
 
-Create a private schedule or edit existing interval and fixed-time entries.
+Create or edit interval services, fixed-time windows and recurring triggers.
 Press Enter to keep a displayed default value. A changed schedule is backed
 up before replacement. Only an already active scheduler is restarted.
 
@@ -199,19 +199,42 @@ prompt_yes_no() {
 
 prompt_service_type() {
     local default_type="${1:-interval}" answer default_number
-    [[ "$default_type" == "timed" ]] && default_number=2 || default_number=1
+    case "$default_type" in
+        timed) default_number=2 ;;
+        trigger) default_number=3 ;;
+        *) default_number=1 ;;
+    esac
 
     while true; do
         printf '\nService type:\n' >&2
         printf '  1) Interval rotation (run/off/repeat)\n' >&2
         printf '  2) Fixed time (daily, weekly, or monthly window)\n' >&2
+        printf '  3) Trigger once per occurrence (run until the service exits)\n' >&2
         read_answer "Choose service type [$default_number]: " answer
         answer="${answer:-$default_number}"
         case "${answer,,}" in
             1|interval|repeat|repeatable) printf 'interval\n'; return 0 ;;
             2|fixed|timed|time) printf 'timed\n'; return 0 ;;
-            *) prompt_log "Choose 1 or 2." ;;
+            3|trigger) printf 'trigger\n'; return 0 ;;
+            *) prompt_log "Choose 1, 2, or 3." ;;
         esac
+    done
+}
+
+# Timed entries with an empty end time represent a single trigger.
+prompt_primary_times() {
+    local type=$1
+    local -n start_answer=$2 end_answer=$3
+    if [[ $type == trigger ]]; then
+        start_answer="$(prompt_time 'Trigger time' "${4:-}")"
+        end_answer=""
+        return 0
+    fi
+    start_answer="$(prompt_time 'Primary start time' "${4:-}")"
+    while true; do
+        end_answer="$(prompt_time 'Primary end time' "${5:-}")"
+        [[ $end_answer != "$start_answer" && $end_answer != "$start_answer:00" && $start_answer != "$end_answer:00" ]] && break
+        prompt_log "Start and end time cannot be equal."
     done
 }
 
@@ -365,8 +388,12 @@ append_timed_config() {
         if [[ -n "$day" ]]; then
             printf '    --day %q \\\n' "$day"
         fi
-        printf '    --start %q \\\n' "$start_time"
-        printf '    --end %q' "$end_time"
+        if [[ -z $end_time ]]; then
+            printf '    --trigger %q' "$start_time"
+        else
+            printf '    --start %q \\\n' "$start_time"
+            printf '    --end %q' "$end_time"
+        fi
     } >> "$output_file"
     append_dependency_options "$output_file" "$dependencies" "$dep_start" "$dep_stop"
     printf '\n' >> "$output_file"
@@ -424,13 +451,14 @@ capture_interval_entry() {
 
 capture_timed_entry() {
     local unit="" schedule="" day="" start_time="" end_time=""
-    local dependencies="" dep_start="0" dep_stop="0" index
+    local dependencies="" dep_start="0" dep_stop="0" index trigger=""
 
     while (($# > 0)); do
         case "$1" in
             --unit) unit="${2:-}"; shift 2 ;;
             --schedule) schedule="${2:-}"; shift 2 ;;
             --day) day="${2:-}"; shift 2 ;;
+            --trigger) trigger="${2:-}"; shift 2 ;;
             --start) start_time="${2:-}"; shift 2 ;;
             --end) end_time="${2:-}"; shift 2 ;;
             --dependencies) dependencies="${2:-}"; shift 2 ;;
@@ -440,6 +468,13 @@ capture_timed_entry() {
         esac
     done
 
+    # A malformed window must never silently turn into a trigger in the wizard.
+    if [[ -n $trigger ]]; then
+        [[ -z $start_time && -z $end_time ]] || fail "cannot mix --trigger with --start or --end"
+        start_time=$trigger
+    else
+        [[ -n $start_time && -n $end_time ]] || fail "use --trigger or supply both --start and --end"
+    fi
     index="${#EDIT_KIND[@]}"
     EDIT_KIND[index]="timed"
     EDIT_UNIT[index]="$unit"
@@ -578,12 +613,7 @@ EOF_CONFIG
                 weekly) day="$(prompt_weekday)" ;;
                 monthly) day="$(prompt_month_day)" ;;
             esac
-            start_time="$(prompt_time 'Primary start time')"
-            while true; do
-                end_time="$(prompt_time 'Primary end time')"
-                [[ "$end_time" != "$start_time" ]] && break
-                prompt_log "Start and end time cannot be equal."
-            done
+            prompt_primary_times "$service_type" start_time end_time
         fi
 
         dependencies="$(prompt_dependencies "$unit")"
@@ -648,7 +678,9 @@ EOF_CONFIG
         # edited units remain reserved.
         unset 'WIZARD_PRIMARY_UNITS[$old_unit]'
 
-        service_type="$(prompt_service_type "${EDIT_KIND[index]}")"
+        service_type="${EDIT_KIND[index]}"
+        if [[ $service_type == timed && -z ${EDIT_END[index]} ]]; then service_type=trigger; fi
+        service_type="$(prompt_service_type "$service_type")"
         unit="$(prompt_unique_unit "$old_unit")"
 
         if [[ "$service_type" == "interval" ]]; then
@@ -671,12 +703,8 @@ EOF_CONFIG
                 weekly) day="$(prompt_weekday "${EDIT_DAY[index]:-Monday}")" ;;
                 monthly) day="$(prompt_month_day "${EDIT_DAY[index]:-1}")" ;;
             esac
-            start_time="$(prompt_time 'Primary start time' "${EDIT_START[index]:-08:00}")"
-            while true; do
-                end_time="$(prompt_time 'Primary end time' "${EDIT_END[index]:-09:00}")"
-                [[ "$end_time" != "$start_time" ]] && break
-                prompt_log "Start and end time cannot be equal."
-            done
+            prompt_primary_times "$service_type" start_time end_time \
+                "${EDIT_START[index]:-08:00}" "${EDIT_END[index]:-09:00}"
         fi
 
         dependencies="$(prompt_dependencies "$unit" "${EDIT_DEPENDENCIES[index]}")"

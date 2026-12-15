@@ -5,7 +5,7 @@
 # OctoSerat manages two kinds of primary service:
 #   1. Interval services that rotate according to run/off durations.
 #   2. Fixed-time services that own the slot during daily, weekly, or monthly
-#      time windows.
+#      time windows or until a triggered service exits.
 #
 # Every systemd operation is explicitly scoped to the current user's manager
 # through `systemctl --user`. The sequential scheduler and its fixed-time
@@ -29,6 +29,8 @@ readonly OCTOSERAT_DEFAULT_CONFIG="${HOME}/.config/octoserat/octoserat.conf"
 readonly OCTOSERAT_DEFAULT_RUNTIME_DIR="${HOME}/.local/state/octoserat"
 readonly OCTOSERAT_DEFAULT_LOCK_FILE="${OCTOSERAT_DEFAULT_RUNTIME_DIR}/daemon.lock"
 readonly OCTOSERAT_UTILIZATION_SCALE=1000000
+# Admission tolerance for a trigger. It never limits how long its job can run.
+readonly OCTOSERAT_TRIGGER_GRACE=60
 
 CONFIG_FILE="${OCTOSERAT_CONFIG_FILE:-${OCTOSERAT_DEFAULT_CONFIG}}"
 RUNTIME_DIR="${OCTOSERAT_RUNTIME_DIR:-${OCTOSERAT_DEFAULT_RUNTIME_DIR}}"
@@ -321,11 +323,12 @@ octoserat_service() {
 
 # Register one fixed-time service.
 #
-# Required for all schedules: --unit, --schedule, --start, --end
+# Required: --unit, --schedule and either --trigger or both --start and --end
 # Required for weekly/monthly: --day
 # Optional: --dependencies, --dependency-startup, --dependency-shutdown
 #
 # Examples:
+#   --schedule daily   --trigger 03:00
 #   --schedule daily   --start 08:00 --end 09:00
 #   --schedule weekly  --day Friday --start 18:00 --end 22:00
 #   --schedule monthly --day 5      --start 01:00 --end 03:00
@@ -334,11 +337,12 @@ octoserat_service() {
 octoserat_timed_service() {
     local unit="" schedule="" day_value="" start_time="" end_time=""
     local dependencies="" dep_start_value="0" dep_stop_value="0"
-    local normalized_day="" dep_start_seconds dep_stop_seconds
+    local normalized_day="" dep_start_seconds dep_stop_seconds trigger=""
+    local has_trigger=0 has_window=0
 
     while (($# > 0)); do
         case "$1" in
-            --unit|--schedule|--day|--start|--end|--dependencies|--dependency-startup|--dependency-shutdown)
+            --unit|--schedule|--day|--trigger|--start|--end|--dependencies|--dependency-startup|--dependency-shutdown)
                 (($# >= 2)) || {
                     config_error "missing value after $1"
                     return 1
@@ -347,8 +351,9 @@ octoserat_timed_service() {
                     --unit) unit="$2" ;;
                     --schedule) schedule="${2,,}" ;;
                     --day) day_value="$2" ;;
-                    --start) start_time="$2" ;;
-                    --end) end_time="$2" ;;
+                    --trigger) trigger="$2"; ((has_trigger += 1)) ;;
+                    --start) start_time="$2"; has_window=1 ;;
+                    --end) end_time="$2"; has_window=1 ;;
                     --dependencies) dependencies="$2" ;;
                     --dependency-startup) dep_start_value="$2" ;;
                     --dependency-shutdown) dep_stop_value="$2" ;;
@@ -400,18 +405,27 @@ octoserat_timed_service() {
             ;;
     esac
 
-    validate_time_of_day "$start_time" || {
-        config_error "$unit has invalid --start time: $start_time"
-        return 1
-    }
-    validate_time_of_day "$end_time" || {
-        config_error "$unit has invalid --end time: $end_time"
-        return 1
-    }
-    [[ "$start_time" != "$end_time" ]] || {
-        config_error "$unit --start and --end cannot be equal"
-        return 1
-    }
+    if ((has_trigger)); then
+        if ((has_trigger != 1 || has_window)) || ! validate_time_of_day "$trigger"; then
+            config_error "$unit requires one valid --trigger without --start or --end"
+            return 1
+        fi
+        # Share calendar calculations. Empty TIMED_END identifies a trigger.
+        start_time="$trigger"
+    else
+        validate_time_of_day "$start_time" || {
+            config_error "$unit has invalid --start time: $start_time"
+            return 1
+        }
+        validate_time_of_day "$end_time" || {
+            config_error "$unit has invalid --end time: $end_time"
+            return 1
+        }
+        [[ "$start_time" != "$end_time" && "$start_time:00" != "$end_time" && "$end_time:00" != "$start_time" ]] || {
+            config_error "$unit --start and --end cannot be equal"
+            return 1
+        }
+    fi
 
     dep_start_seconds="$(parse_duration "$dep_start_value")" || {
         config_error "$unit has invalid --dependency-startup duration: $dep_start_value"
@@ -591,6 +605,19 @@ systemctl_user() {
 
     assert_allowed_unit "$unit" || return 1
     case "$action" in
+        start-wait)
+            # --wait covers Type=exec as well as Type=oneshot. Wait on the
+            # client as a child so a shutdown signal can interrupt the wait.
+            local client
+            systemctl --user --wait start -- "$unit" &
+            client=$!
+            if wait "$client"; then return 0; fi
+            if ((SHUTDOWN_REQUESTED)); then
+                kill "$client" 2>/dev/null || true
+                wait "$client" 2>/dev/null || true
+            fi
+            return 1
+            ;;
         start|stop) ;;
         *)
             error "unsupported systemctl action: $action"
@@ -638,7 +665,9 @@ sleep_for() {
     [[ "${OCTOSERAT_NO_SLEEP:-0}" == "1" ]] && return 0
     ((seconds > 0)) || return 0
 
-    target=$(($(now_epoch) + seconds))
+    # Keep calendar deadlines absolute even if selecting the next service
+    # spanned a clock tick. Durations still start at the current instant.
+    target=${2:-$(($(now_epoch) + seconds))}
     while ((SHUTDOWN_REQUESTED == 0)); do
         current="$(now_epoch)"
         ((current < target)) || return 0
@@ -653,7 +682,7 @@ sleep_until_epoch() {
 
     now="$(now_epoch)"
     ((target > now)) || return 0
-    sleep_for "$((target - now))"
+    sleep_for "$((target - now))" "$target"
 }
 
 # Sleep for a duration but never beyond a fixed-time takeover boundary.
@@ -676,7 +705,7 @@ sleep_bounded() {
     normal_end=$((now + duration))
 
     if ((boundary < normal_end)); then
-        sleep_for "$((boundary - now))" || return 1
+        sleep_for "$((boundary - now))" "$boundary" || return 1
         return 2
     fi
 
@@ -930,9 +959,43 @@ timed_next_start() {
     esac
 }
 
+# One high-water mark per primary in local calendar time. This also guards
+# the repeated civil hour when clocks move back. The scheduler lock serializes
+# readers and writers. Refuse to repeat an attempt if the record is damaged.
+trigger_pending() {
+    local unit=$1 start=$2 record="$RUNTIME_DIR/triggers/$1" previous stamp
+    [[ -e $record || -L $record ]] || return 0
+    if [[ ! -f $record || -L $record ]] || ! read -r previous < "$record" ||
+       [[ ! $previous =~ ^[0-9]{14}$ ]]; then
+        error "cannot verify the previous trigger for $unit at $record"
+        return 1
+    fi
+    stamp=$(date -d "@$start" +%Y%m%d%H%M%S) || return 1
+    [[ $stamp > $previous ]]
+}
+
+# Claim before talking to systemd. A crash between these steps can lose one
+# occurrence, but retrying an ambiguous external action could duplicate it.
+claim_trigger() {
+    local unit=$1 start=$2 dir="$RUNTIME_DIR/triggers" tmp
+    mkdir -m 700 -p -- "$dir" || return 1
+    trigger_pending "$unit" "$start" || return 1
+    tmp=$(mktemp "$dir/.pending.XXXXXXXX") || return 1
+    if ! date -d "@$start" +%Y%m%d%H%M%S > "$tmp" ||
+       ! mv -fT -- "$tmp" "$dir/$unit"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+}
+
 timed_window_end() {
     local unit="$1" start_epoch="$2" start_date end_epoch end_date
 
+    # A trigger has a latest eligible start, never a scheduled stop.
+    if [[ -z ${TIMED_END[$unit]} ]]; then
+        printf '%s\n' "$((start_epoch + OCTOSERAT_TRIGGER_GRACE))"
+        return 0
+    fi
     start_date="$(local_date "$start_epoch")"
     end_epoch="$(epoch_for_date_time "$start_date" "${TIMED_END[$unit]}")"
     if ((end_epoch <= start_epoch)); then
@@ -951,7 +1014,8 @@ timed_window_for_now() {
     start="$(timed_recent_start "$unit" "$now")" || return 1
     end="$(timed_window_end "$unit" "$start")"
     dispatch=$((start - TIMED_DEP_START[$unit]))
-    if ((dispatch <= now && now < end)); then
+    if ((dispatch <= now && now < end)) &&
+       { [[ -n ${TIMED_END[$unit]} ]] || trigger_pending "$unit" "$start"; }; then
         printf '%s|%s|%s\n' "$start" "$end" "$dispatch"
         return 0
     fi
@@ -959,7 +1023,8 @@ timed_window_for_now() {
     start="$(timed_next_start "$unit" "$now")" || return 1
     end="$(timed_window_end "$unit" "$start")"
     dispatch=$((start - TIMED_DEP_START[$unit]))
-    if ((dispatch <= now && now < end)); then
+    if ((dispatch <= now && now < end)) &&
+       { [[ -n ${TIMED_END[$unit]} ]] || trigger_pending "$unit" "$start"; }; then
         printf '%s|%s|%s\n' "$start" "$end" "$dispatch"
         return 0
     fi
@@ -993,6 +1058,12 @@ next_timed_dispatch_after() {
 
     for unit in "${TIMED_UNITS[@]}"; do
         start="$(timed_next_start "$unit" "$now")" || continue
+        # If the clock moved back, wake at the skipped time and recompute
+        # the next occurrence instead of continually trying its warm-up.
+        if [[ -z ${TIMED_END[$unit]} ]] && ! trigger_pending "$unit" "$start"; then
+            ((earliest == 0 || start < earliest)) && earliest="$start"
+            continue
+        fi
         dispatch=$((start - TIMED_DEP_START[$unit]))
         ((dispatch < now)) && dispatch="$now"
         ((earliest == 0 || dispatch < earliest)) && earliest="$dispatch"
@@ -1035,24 +1106,41 @@ run_timed_lifecycle() {
         return 0
     fi
 
-    if ! start_unit "$unit"; then
-        error "failed to start fixed-time primary $unit"
-        stop_current_lifecycle
-        return 1
-    fi
-    CURRENT_PRIMARY="$unit"
-    PRIMARY_STARTED=1
+    if [[ -z ${TIMED_END[$unit]} ]]; then
+        if ! claim_trigger "$unit" "$start_epoch"; then
+            error "could not record trigger for $unit, refusing to start it"
+            stop_current_lifecycle
+            return 1
+        fi
+        log "triggering $unit for $(date -d "@$start_epoch" '+%F %T')"
+        CURRENT_PRIMARY="$unit"
+        PRIMARY_STARTED=1
+        if ! systemctl_user start-wait "$unit"; then
+            error "triggered service $unit failed or was interrupted"
+            stop_current_lifecycle
+            return 1
+        fi
+        log "triggered service $unit finished"
+    else
+        if ! start_unit "$unit"; then
+            error "failed to start fixed-time primary $unit"
+            stop_current_lifecycle
+            return 1
+        fi
+        CURRENT_PRIMARY="$unit"
+        PRIMARY_STARTED=1
 
-    log "$unit owns the fixed-time slot until $(date -d "@$end_epoch" '+%Y-%m-%d %H:%M:%S')"
-    sleep_until_epoch "$end_epoch" || {
-        stop_current_lifecycle
-        return 1
-    }
+        log "$unit owns the fixed-time slot until $(date -d "@$end_epoch" '+%Y-%m-%d %H:%M:%S')"
+        sleep_until_epoch "$end_epoch" || {
+            stop_current_lifecycle
+            return 1
+        }
 
-    if ! stop_unit "$unit"; then
-        error "failed to stop fixed-time primary $unit"
-        stop_current_lifecycle
-        return 1
+        if ! stop_unit "$unit"; then
+            error "failed to stop fixed-time primary $unit"
+            stop_current_lifecycle
+            return 1
+        fi
     fi
     CURRENT_PRIMARY=""
 
@@ -1095,7 +1183,7 @@ print_schedule() {
 
     if ((${#TIMED_UNITS[@]} > 0)); then
         printf '\nFixed-time services\n'
-        printf '%-4s %-34s %-9s %-12s %-8s %-8s %s\n' '#' 'Primary unit' 'Schedule' 'Day' 'Start' 'End' 'Dependencies'
+        printf '%-4s %-34s %-9s %-12s %-8s %-8s %s\n' '#' 'Primary unit' 'Schedule' 'Day' 'Start' 'End/Mode' 'Dependencies'
         for unit in "${TIMED_UNITS[@]}"; do
             case "${TIMED_SCHEDULE[$unit]}" in
                 daily) detail='-' ;;
@@ -1105,9 +1193,9 @@ print_schedule() {
             deps="${TIMED_DEPENDENCIES[$unit]:--}"
             printf '%-4s %-34s %-9s %-12s %-8s %-8s %s\n' \
                 "$((TIMED_INDEX[$unit] + 1))" "$unit" "${TIMED_SCHEDULE[$unit]}" \
-                "$detail" "${TIMED_START[$unit]}" "${TIMED_END[$unit]}" "$deps"
+                "$detail" "${TIMED_START[$unit]}" "${TIMED_END[$unit]:-trigger}" "$deps"
         done
-        printf 'Fixed-time windows take priority over and pause interval rotation.\n'
+        printf 'Fixed-time windows and triggers take priority over interval rotation.\n'
     fi
 }
 
@@ -1197,7 +1285,7 @@ run_scheduler() {
                 sleep_seconds=1
             fi
             log "nothing is eligible; waiting $sleep_seconds seconds"
-            sleep_for "$sleep_seconds" || break
+            sleep_for "$sleep_seconds" "$((now + sleep_seconds))" || break
             continue
         fi
 

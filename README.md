@@ -2,8 +2,9 @@
 
 OctoSerat is a Bash scheduler for **systemd user services**. It gives the
 configured primary services one execution slot. Interval services rotate in
-that slot. A daily, weekly, or monthly fixed-time service can take over the
-slot and return it to the rotation when its window ends.
+that slot. Daily, weekly and monthly schedules take priority. Use a
+**trigger** for a job that exits on its own or a **window** to reserve the
+slot from a start time to an end time.
 
 ## Install on Ubuntu
 
@@ -56,8 +57,9 @@ systemctl --user enable --now octoserat.service
 systemctl --user status octoserat.service
 ```
 
-The wizard asks for an interval or fixed-time schedule, the primary unit, its
-timings and any dependencies. It saves the validated schedule in
+The wizard offers intervals, fixed windows and triggers. Choose **3** for
+a trigger, then enter the unit, recurrence, time and any dependencies.
+The wizard saves the validated schedule in
 `~/.config/octoserat/octoserat.conf`. Enable only the scheduler. Leave the
 managed primary units disabled and remove competing timers or other triggers
 if OctoSerat should have exclusive control.
@@ -78,19 +80,30 @@ administrator authorization.
 
 ## Manage one service from the command line
 
-OctoSerat 3.1.0 can create your first schedule or edit a single entry without
-opening the wizard. Run these commands as the service owner. For example,
-preview a daily window for an existing Octork dry-run task named `sample`.
+Run these commands as the service owner. For example, with OctoSerat 3.2.0
+you can preview a daily 03:00 trigger for an existing Octork dry-run task
+named `sample`.
 
 ```bash
-octoserat add --unit octork-dry@sample.service \
-    --schedule daily --start 03:00 --end 03:01 --dry-run
+octoserat add --unit octork-dry@sample.service --trigger 03:00 --dry-run
 ```
 
 `--dry-run` validates the proposed configuration without saving it or
-contacting systemd. Remove that flag to save the window. The
+contacting systemd. Remove that flag to save the trigger. The
 `octork-dry@` unit itself performs an Octork dry run when scheduled.
-OctoSerat reserves the entire window even if the service exits early.
+
+On `add`, a trigger defaults to `--schedule daily`. For weekly or monthly
+triggers, set both `--schedule` and `--day`. To switch an existing timed
+entry to a trigger, supply `--trigger` to `update`. To switch back to a
+window, supply both `--start` and `--end`. These examples preview each
+change independently.
+
+```bash
+octoserat add --unit report.service --schedule weekly --day Friday --trigger 07:30 --dry-run
+octoserat add --unit archive.service --schedule monthly --day 5 --trigger 01:00:30 --dry-run
+octoserat update --unit octork-dry@sample.service --trigger 03:15 --dry-run
+octoserat update --unit octork-dry@sample.service --start 03:00 --end 03:01 --dry-run
+```
 
 For interval rotation, supply `--run` and `--off`. To change only the
 duration, provide just that field to `update`.
@@ -103,12 +116,12 @@ octoserat list
 ```
 
 Each primary unit can appear once, including disabled entries. Use distinct
-instances for different windows. To remove helpers and their delays, pass
+instances for different schedules. To remove helpers and their delays, pass
 `--dependencies -` to `update`. Interval and fixed-time options cannot be mixed.
-For a change of schedule type, use the wizard.
+Use the wizard to switch between interval and fixed-time scheduling.
 
 **Saving a change restarts an active scheduler.** This interrupts its
-current cycle and may immediately start work in an open window. An inactive
+current cycle and may immediately start a due trigger or open window. An inactive
 scheduler stays inactive. OctoSerat validates the whole schedule, makes a
 private backup of the previous file and replaces it atomically. Unchanged
 entries need no backup or restart. For custom Bash files, direct edits
@@ -178,7 +191,7 @@ Within the configuration owned by OctoSerat:
 - Only units declared as primaries or dependencies may be controlled.
 - Managed units are started and stopped, never enabled or disabled.
 - One interval service, one fixed-time service, or any mixture is valid.
-- Fixed-time windows take priority over interval rotation.
+- Triggers and windows take priority over interval rotation.
 - Dependencies start in declaration order and stop in reverse order.
 - The scheduler uses one process lock, preventing duplicate OctoSerat daemons.
 
@@ -200,6 +213,7 @@ starting or stopping additional services.
 | Documentation and example files | `/usr/share/doc/octoserat/` |
 | User schedule and configuration backups | `~/.config/octoserat/` |
 | Per-user scheduler lock | `~/.local/state/octoserat/daemon.lock` |
+| Last trigger attempt per unit | `~/.local/state/octoserat/triggers/` |
 
 The scheduler requires Bash 5 or newer, a systemd user manager, `flock` and
 GNU core utilities. APT resolves the package dependencies.
@@ -310,9 +324,44 @@ Environment=TZ=Africa/Windhoek
 Preview the clock with `TZ=Africa/Windhoek octoserat --check`. Apply the
 override at a suitable break with
 `systemctl --user try-restart octoserat.service`. This setting covers every
-window in the scheduler, leaving the server's system timezone unchanged.
+trigger and window, leaving the server's system timezone unchanged.
 
-### Every day
+### Trigger a job that exits on its own
+
+Use `--trigger` in place of `--start` and `--end`. A daily trigger saved by
+the wizard or CLI uses this configuration syntax.
+
+```bash
+octoserat_timed_service \
+    --unit "octork-dry@sample.service" \
+    --schedule daily \
+    --trigger 03:00
+```
+
+OctoSerat starts dependencies early for their configured warm-up. When
+the local service exits, OctoSerat waits for any dependency shutdown delay,
+stops the helpers and releases the slot. For a live Octork task, the local
+command finishes after submitting the request. The scheduler never waits
+for the remote GitHub workflow. A window reserves the entire period even
+if the service exits early.
+
+Use a finite service with `Restart=no` and `RemainAfterExit=no`. A stuck
+job can hold the slot indefinitely. OctoSerat imposes no global time limit.
+For a per-unit limit, set `RuntimeMaxSec=` for `Type=exec` or
+`TimeoutStartSec=` for `Type=oneshot` in the unit's `[Service]` section.
+
+**Missed and interrupted triggers.** A trigger can start less than 60
+seconds after its scheduled time. For 03:00:00, the last eligible second
+is 03:00:59. At 03:01:00 the scheduler skips it. This grace period only
+limits how late a job can start. The job may run longer.
+
+Before asking systemd to start the primary, OctoSerat records the scheduled
+local date and time for that unit. Keep the same state directory across
+restarts so each occurrence is attempted at most once. A failed or uncertain
+start gets no automatic retry. Inspect the user journal and any remote run
+history before retrying manually.
+
+### Daily window
 
 ```bash
 octoserat_timed_service \
@@ -402,17 +451,21 @@ the window, after which the primary starts for the remainder of the window.
 | `--unit` | Yes | Primary systemd user service |
 | `--schedule` | Yes | `daily`, `weekly`, or `monthly` |
 | `--day` | Weekly/monthly | Weekday or day of month |
-| `--start` | Yes | Local 24-hour primary start time |
-| `--end` | Yes | Local 24-hour primary end time |
+| `--trigger` | Trigger only | Local time to start a finite service |
+| `--start` | Window only | Local 24-hour primary start time |
+| `--end` | Window only | Local 24-hour primary end time |
 | `--dependencies` | No | Ordered, space-separated user-service list |
 | `--dependency-startup` | No | How long before primary start dependencies begin |
 | `--dependency-shutdown` | No | Delay after primary stop before dependencies stop |
 
 Time values use `HH:MM` or `HH:MM:SS`. Start and end may not be equal.
+Use `octoserat show --unit NAME.service --json` or `octoserat list --json`
+to inspect saved triggers. Each trigger has `"kind": "timed"` and a
+`trigger` field.
 
 ## Priority and overlap behavior
 
-Fixed-time windows always take priority over intervals.
+Triggers and fixed windows take priority over intervals.
 
 When a fixed-time dependency-dispatch boundary is reached:
 
@@ -421,17 +474,14 @@ When a fixed-time dependency-dispatch boundary is reached:
 3. The fixed service dependency lifecycle begins.
 4. No interval service starts until the fixed lifecycle has completed.
 
-A long fixed-time window may cause interval services to exceed their configured
-`--max-off` value. This is intentional because the fixed window explicitly
-suspends interval rotation. The scheduler logs overdue interval deadlines when
-normal rotation resumes.
+A long window or trigger job may cause interval services to exceed their
+configured `--max-off` value. The scheduler logs overdue interval deadlines
+when normal rotation resumes.
 
-Fixed-time windows should normally not overlap. If two windows overlap,
-OctoSerat preserves exclusivity and selects the first fixed service declared in
-the config. When it ends, another fixed service whose window is still open may
-run for the remaining portion of its window. This deterministic behavior avoids
-a collision, but overlapping fixed schedules should be corrected in the config
-when both services are expected to receive their full windows.
+When the slot becomes available, the first eligible timed service in
+declaration order takes it. Another window that is still open can run for
+the remaining time. A waiting trigger can expire while the slot is busy.
+Allow for each job's runtime and dependency delays when spacing out jobs.
 
 ## Interval selection
 
@@ -459,12 +509,12 @@ Whenever OctoSerat starts, it:
 1. Loads and validates the configuration.
 2. Stops only enabled schedule entries and their dependencies to establish a clean
    starting state.
-3. Checks whether a fixed-time window currently owns the slot.
-4. Runs that fixed service immediately when a window is active.
+3. Checks for eligible triggers and windows, including dependency warm-up.
+4. Starts the first eligible timed service's lifecycle.
 5. Otherwise starts the first interval declaration immediately.
 6. Uses normal deadline selection after the first interval lifecycle.
 
-With only fixed-time declarations and no currently active window, OctoSerat
+With only fixed-time declarations and no eligible service, OctoSerat
 sleeps until the next fixed-time dependency-dispatch boundary.
 
 With only one interval service, the lifecycle remains:
@@ -501,7 +551,7 @@ period = run + maximum off
 ```
 
 A clearly overloaded interval configuration above 100% is rejected. Fixed-time
-windows are not included in this percentage because they deliberately suspend
+windows and triggers are excluded from this percentage because they suspend
 interval guarantees.
 
 ## Command reference
@@ -513,7 +563,7 @@ options.
 | Command | Effect |
 | --- | --- |
 | `octoserat` | Run the configured schedule in the foreground |
-| `octoserat add --unit NAME.service` | Add an interval or fixed window using the timing options above |
+| `octoserat add --unit NAME.service` | Add an interval, window or trigger using the timing options above |
 | `octoserat update --unit NAME.service` | Edit the specified fields of one entry |
 | `octoserat disable --unit NAME.service` | Pause a schedule entry and retain its settings |
 | `octoserat enable --unit NAME.service` | Resume a paused entry after validation |

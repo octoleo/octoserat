@@ -1,4 +1,4 @@
-.TH OCTOSERAT 1 "2026-12-15" "OctoSerat 3.1.0" "User Commands"
+.TH OCTOSERAT 1 "2026-12-15" "OctoSerat 3.2.0" "User Commands"
 .SH NAME
 octoserat \- schedule systemd user services in one exclusive execution slot
 .SH SYNOPSIS
@@ -18,6 +18,13 @@ octoserat \- schedule systemd user services in one exclusive execution slot
 .I options
 .RB [ \-\-dry\-run ]
 .br
+.B octoserat add
+.BI "\-\-unit " name.service
+.RB [ \-\-schedule " daily|weekly|monthly" ]
+.RB [ \-\-day " DAY" ]
+.BI "\-\-trigger " HH:MM[:SS]
+.RB [ \-\-dry\-run ]
+.br
 .B octoserat
 .BR enable " | " disable " | " remove
 .BI "\-\-unit " name.service
@@ -35,8 +42,9 @@ octoserat \- schedule systemd user services in one exclusive execution slot
 .SH DESCRIPTION
 .B octoserat
 schedules primary services in the current user's systemd manager.
-It rotates interval services and gives fixed-time services priority during
-their daily, weekly, or monthly windows.
+It rotates interval services and gives daily, weekly or monthly triggers
+and windows priority. A trigger starts a job that exits on its own.
+A window reserves the slot until a specified end time.
 Each declaration can specify dependencies to start before its primary and
 stop afterward.
 .PP
@@ -60,17 +68,24 @@ Mutations accept
 to validate and display the proposed schedule without saving or contacting
 systemd. A saved change replaces the validated file atomically, keeps a
 private backup of the old file and restarts an already active scheduler.
-This interrupts the current cycle and can start work immediately inside
-an open window. An inactive scheduler stays inactive.
+This interrupts the current cycle and can start work immediately for a
+due trigger or an open window. An inactive scheduler stays inactive.
 .TP
 .B add
 Create one primary entry. Specify interval or fixed-time options as
-described under CONFIGURATION. Each primary can appear once.
+described under CONFIGURATION. A trigger defaults to daily when added
+without a schedule. Each primary can appear once.
 .TP
 .B update
 Change the supplied fields and retain the rest. Use
 .B \-\-dependencies \-
-to clear helpers and their delays. Use the wizard to change schedule type.
+to clear helpers and their delays. To convert a window to a trigger, supply
+.BR \-\-trigger .
+To convert a trigger to a window, supply both
+.B \-\-start
+and
+.BR \-\-end .
+Use the wizard to switch between interval and fixed-time scheduling.
 Direct edits preserve unrelated declarations. Edit dynamic Bash expressions
 by hand if the manager cannot isolate a single literal declaration.
 .TP
@@ -91,10 +106,12 @@ List all entries in declaration order or show one entry by unit name.
 Add
 .B \-\-json
 for a JSON array or a single object, respectively.
+Trigger entries have kind "timed" and a "trigger" field.
 .TP
 .B configure
 Create a schedule interactively, edit the current declarations, or append
-services. Press Enter to accept displayed defaults. Enter a single hyphen
+services. Choose option 3 for a trigger.
+Press Enter to accept displayed defaults. Enter a single hyphen
 at the dependency-list prompt to clear existing dependencies.
 The manager validates changes, saves the previous configuration as a private
 backup, and restarts the scheduler if it is already active.
@@ -126,7 +143,7 @@ It does not check whether the units are installed.
 .TP
 .B \-\-once
 Run one primary lifecycle, then exit. With only timed services it can wait
-until the next eligible window.
+until the next eligible trigger or window.
 .TP
 .BI "\-\-cycles " count
 Run at most the specified positive number of primary lifecycles, then exit.
@@ -172,20 +189,24 @@ octoserat_service \e
     \-\-unit indexer.service \-\-run 2m \-\-off 10m \-\-max-off 15m
 .EE
 .PP
-With no active timed window, the first declared interval service starts on
+With no eligible timed service, the first declared interval service starts on
 initial dispatch. Thereafter, eligible services are selected by earliest
 maximum-off deadline, with declaration order breaking ties.
 Eligibility and deadline are measured from the last primary stop.
 Dependency startup time is subtracted from both dispatch times.
 Validation rejects estimated interval utilization above 100 percent.
 It sums (dependency startup + run + dependency shutdown) / (run + maximum off)
-over interval declarations. Fixed-time windows suspend interval deadlines.
+over interval declarations. Triggers and windows suspend interval deadlines.
 .SS Fixed-time declarations
 .B octoserat_timed_service
 requires
-.BR \-\-unit ,
-.BR \-\-schedule ,
-.BR \-\-start ,
+.B \-\-unit
+and
+.BR \-\-schedule .
+Specify either
+.B \-\-trigger
+or the pair
+.B \-\-start
 and
 .BR \-\-end .
 Specify local 24-hour times as HH:MM or HH:MM:SS.
@@ -211,6 +232,31 @@ a weekday name, common abbreviation, or ISO weekday number
 Give
 .B \-\-day
 a calendar day from 1 to 31. Months without that date are skipped.
+.SS Triggers
+.EX
+octoserat_timed_service \e
+    \-\-unit report.service \-\-schedule daily \-\-trigger 03:00
+.EE
+.PP
+Dependencies warm up before the scheduled time. The primary holds the
+exclusive slot until it exits. The scheduler then applies any shutdown
+delay and stops the dependencies before releasing the slot.
+For Octork, the scheduler waits for the local command to exit.
+It never waits for GitHub Actions to finish the remote workflow.
+.PP
+Use a finite service with Restart=no and RemainAfterExit=no.
+OctoSerat imposes no global timeout. An unresponsive service can block
+other jobs. To set a limit in the unit, use RuntimeMaxSec= for Type=exec
+or TimeoutStartSec= for Type=oneshot.
+.PP
+The primary can start from the scheduled time until just before 60 seconds
+have elapsed. At 60 seconds or later the occurrence is skipped.
+This limit applies only to starting the job.
+Before requesting a start from systemd, OctoSerat records the unit and
+scheduled local date and time on disk. It attempts each occurrence at most
+once, including across scheduler restarts. Failed or uncertain starts are
+not automatically retried. Check the user journal before retrying manually.
+.SS Windows
 .PP
 .EX
 octoserat_timed_service \e
@@ -218,13 +264,14 @@ octoserat_timed_service \e
     \-\-start 22:00 \-\-end 02:00
 .EE
 .PP
-A fixed-time service takes the slot from the start of its dependency warm-up
-through its shutdown sequence.
+A window reserves the slot from the start of dependency warm-up through
+the shutdown sequence, even if the primary exits early.
+.SS Priority
 Interval work yields at the takeover boundary, skipping its normal dependency
-shutdown delay. When choosing among overlapping eligible timed services,
-the first declared has priority. A service whose window remains open after
-the current one finishes may run for the remainder. Plan disjoint windows
-when each service needs its entire allocation.
+shutdown delay. The first eligible trigger or window in declaration order
+takes the free slot. A service whose window remains open after the current
+one finishes may run for the remainder. A waiting trigger can expire while
+the slot is busy.
 .SS Dependencies
 Either declaration accepts
 .B \-\-dependencies
@@ -264,6 +311,23 @@ to apply changes to a running instance. This interrupts its current cycle.
 To stop now and disable automatic startup, use
 .BR "systemctl \-\-user disable \-\-now octoserat.service" .
 .SH EXAMPLES
+Preview a daily trigger for a saved Octork test task.
+.PP
+.EX
+octoserat add \-\-unit octork-dry@sample.service \e
+    \-\-trigger 03:00 \-\-dry\-run
+.EE
+.PP
+Preview a weekly trigger or convert an existing timed entry.
+.PP
+.EX
+octoserat add \-\-unit report.service \-\-schedule weekly \e
+    \-\-day Friday \-\-trigger 07:30 \-\-dry\-run
+octoserat update \-\-unit report.service \-\-trigger 07:45 \-\-dry\-run
+octoserat update \-\-unit report.service \e
+    \-\-start 07:30 \-\-end 08:00 \-\-dry\-run
+.EE
+.PP
 Preview a daily window, then inspect all saved entries.
 .PP
 .EX
@@ -312,6 +376,10 @@ in the same directory.
 .I ~/.local/state/octoserat/daemon.lock
 Default scheduler lock.
 .TP
+.I ~/.local/state/octoserat/triggers/
+Last scheduled trigger attempt per unit. Preserve these records across
+restarts to avoid duplicate starts.
+.TP
 .I /usr/lib/systemd/user/octoserat.service
 Packaged unit for the systemd user manager.
 .TP
@@ -320,7 +388,7 @@ Installed README and examples, including the project service and schedule.
 .SH ENVIRONMENT
 .TP
 .B TZ
-Set the timezone of the scheduler process for all fixed windows.
+Set the timezone of the scheduler process for all triggers and windows.
 For a background service, use
 .B systemctl \-\-user edit octoserat.service
 and add the following lines, then restart the scheduler at a suitable break.
@@ -341,6 +409,7 @@ takes precedence. The configuration manager writes to its usual private path.
 .TP
 .BR OCTOSERAT_RUNTIME_DIR ", " OCTOSERAT_LOCK_FILE
 Override the runtime directory or lock file for a foreground scheduler.
+The runtime directory holds the trigger records.
 Changing the directory alone does not change the default lock path.
 Schedulers that must share a slot must use the same lock.
 .SH EXIT STATUS

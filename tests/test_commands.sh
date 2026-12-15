@@ -79,6 +79,61 @@ test_interval_and_fixed_windows() {
     assert_eq '' "$(<"$calls")"
 }
 
+test_recurring_triggers() {
+    setup
+    cli add --unit octork-dry@sample.service --trigger 03:00 --dry-run
+    [[ ! -e $config ]] || fail "trigger preview wrote a schedule"
+    assert_eq '' "$(<"$calls")"
+    cli add --unit octork-dry@sample.service --trigger 03:00
+    cli add --unit weekly.service --schedule weekly --day Friday --trigger 04:07:30 \
+        --dependencies helper.service --dependency-startup 10s --dependency-shutdown 2s
+    cli add --unit monthly.service --schedule monthly --day 31 --trigger 00:00
+    cli --check
+    json_matches 'length == 3 and all(.[];
+            .kind == "timed" and .enabled and (has("start") or has("end") | not))
+        and (.[0] | .schedule == "daily" and .trigger == "03:00")
+        and (.[1] | .schedule == "weekly" and .day == "Friday" and .trigger == "04:07:30"
+            and .dependencies == ["helper.service"] and .dependency_startup == "10s" and .dependency_shutdown == "2s")
+        and (.[2] | .schedule == "monthly" and .day == "31" and .trigger == "00:00")' list
+    assert_contains "$(cli list)" 'daily trigger 03:00'
+    assert_contains "$(cli show --unit weekly.service)" 'weekly Friday trigger 04:07:30'
+    cli disable --unit weekly.service
+    cli update --unit weekly.service --trigger 07:45
+    json_matches '.enabled == false and .trigger == "07:45" and .day == "Friday"
+        and .dependencies == ["helper.service"]' show --unit weekly.service
+    cli enable --unit weekly.service
+    cli update --unit weekly.service --schedule daily --dependencies -
+    json_matches '.enabled and .trigger == "07:45" and .schedule == "daily" and .day == ""
+        and .dependencies == []' show --unit weekly.service
+}
+
+test_switch_between_trigger_and_window() {
+    setup
+    cli add --unit job.service --schedule weekly --day Monday --start 01:05 --end 01:30
+    cli update --unit job.service --trigger 03:00
+    json_matches '.trigger == "03:00" and .day == "Monday" and (has("start") or has("end") | not)' show --unit job.service
+    assert_not_contains "$(<"$config")" '--end'
+    cp "$config" "$HOME/original"
+    : > "$calls"
+    cli update --unit job.service --trigger 03:00
+    cli update --unit job.service --start 02:00 --end 04:00 --dry-run
+    reject update --unit job.service --end 03:02
+    reject update --unit job.service --start 03:02
+    reject update --unit job.service --trigger 03:02 --end 03:03
+    reject update --unit job.service --trigger 03:02 --start 03:03
+    reject update --unit job.service --trigger 03:00 --trigger 03:04
+    reject update --unit job.service --trigger 24:00
+    reject add --unit bad.service --trigger 03:00 --run 1m --off 10m
+    reject add --unit bad.service --trigger 03:00 --schedule weekly
+    reject add --unit bad.service --schedule daily
+    cmp "$config" "$HOME/original"
+    assert_eq '' "$(<"$calls")"
+    cli update --unit job.service --start 22:00 --end 01:00
+    json_matches '.start == "22:00" and .end == "01:00" and .day == "Monday"
+        and (has("trigger") | not)' show --unit job.service
+    assert_not_contains "$(<"$config")" '--trigger'
+}
+
 test_interval_defaults_and_dependency_removal() {
     setup
     cli add --unit worker.service --run 10s --off 15m --dependencies db.service \
@@ -280,6 +335,8 @@ SCHEDULE
 }
 
 run_test "CLI adds interval and fixed services and reports JSON" test_interval_and_fixed_windows
+run_test "CLI adds and edits daily, weekly and monthly triggers" test_recurring_triggers
+run_test "switching between triggers and windows requires explicit timing" test_switch_between_trigger_and_window
 run_test "interval max-off defaults to off and dependency removal clears delays" test_interval_defaults_and_dependency_removal
 run_test "partial updates back up once and reload only on change" test_partial_update_and_backup
 run_test "unrelated custom configuration survives edits" test_preserve_existing_shell
