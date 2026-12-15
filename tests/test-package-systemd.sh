@@ -25,7 +25,8 @@ useradd -m -s /bin/bash "$user"
 uid=$(id -u "$user")
 as_user() {
     runuser -u "$user" -- env -u SUDO_USER -u SUDO_UID -u SUDO_GID HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
-        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" "$@"
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+        XDG_CONFIG_HOME="$home/.config" XDG_STATE_HOME="$home/.local/state" TZ=UTC "$@"
 }
 ctl() { as_user systemctl --user "$@"; }
 cleanup() {
@@ -58,7 +59,7 @@ ctl show-environment >/dev/null
 # Give services spawned by the disposable manager their own login environment.
 ctl set-environment HOME="$home" XDG_RUNTIME_DIR="/run/user/$uid" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-    XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share"
+    XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share" XDG_STATE_HOME="$home/.local/state" TZ=UTC
 as_user systemd-run --user --wait --pipe --quiet /usr/bin/systemctl --user show-environment > "$work/manager-environment"
 grep -Fxq "XDG_RUNTIME_DIR=/run/user/$uid" "$work/manager-environment"
 
@@ -88,6 +89,54 @@ ExecStop=/bin/sh -c 'echo stop-$name >> %h/events'
 UNIT
 done
 ctl daemon-reload
+config=$home/.config/octoserat/octoserat.conf
+# Direct commands operate on the disposable account's real schedule. Use a
+# future window so restarting the scheduler here cannot launch any work.
+start=$(date -u -d '10 minutes' +%T)
+end=$(date -u -d '20 minutes' +%T)
+later=$(date -u -d '30 minutes' +%T)
+window=(--unit clock.service --schedule daily --start "$start" --end "$end")
+as_user octoserat add "${window[@]}" --dry-run
+[[ ! -e $config ]] || die "dry run installed a schedule"
+as_user octoserat add "${window[@]}"
+as_user octoserat add --unit first.service --run 1s --off 10s
+as_user octoserat update --unit first.service --run 2s
+as_user octoserat disable --unit first.service
+as_user octoserat list --json | jq -e '
+    map(.unit) == ["clock.service", "first.service"]
+    and .[0].enabled == true and .[1].enabled == false
+    and .[1].run == "2s" and .[1].off == "10s"' >/dev/null
+as_user octoserat enable --unit first.service
+as_user octoserat show --unit first.service --json | jq -e '
+    .unit == "first.service" and .enabled == true' >/dev/null
+as_user octoserat remove --unit first.service
+if as_user octoserat show --unit first.service >/dev/null 2>&1; then
+    die "removed service still present in schedule"
+fi
+as_user octoserat list > "$work/list.txt"
+grep -Fq 'clock.service' "$work/list.txt"
+[[ $(ctl is-active "$unit" || :) == inactive ]] || die "CLI unexpectedly started scheduler"
+cp "$config" "$work/before.conf"
+printf 'n\nn\n' | as_user octoserat configure
+cmp "$work/before.conf" "$config"
+
+ctl start "$unit"
+scheduler_id=$(ctl show -P InvocationID "$unit")
+[[ $scheduler_id =~ ^[0-9a-f]{32}$ ]]
+as_user octoserat update --unit clock.service --end "$later" --dry-run
+as_user octoserat update --unit clock.service --end "$end"
+cmp "$work/before.conf" "$config"
+[[ $(ctl show -P InvocationID "$unit") == "$scheduler_id" ]] || die "dry run or no-op restarted scheduler"
+as_user octoserat update --unit clock.service --end "$later"
+ctl is-active --quiet "$unit"
+[[ $(ctl show -P InvocationID "$unit") != "$scheduler_id" ]] || die "changed schedule was not applied"
+as_user octoserat show --unit clock.service --json | jq -e --arg start "$start" --arg later "$later" '
+    .unit == "clock.service" and .enabled == true
+    and .start == $start and .end == $later' >/dev/null
+as_user octoserat --check
+ctl stop "$unit"
+[[ ! -e $home/events ]] || die "a future window unexpectedly started a demo service"
+
 write_schedule() { as_user tee "$home/project.conf" >/dev/null; }
 configure() { as_user octoserat configure --config "$home/project.conf"; }
 write_schedule <<'CONFIG'
@@ -95,7 +144,6 @@ octoserat_service --unit first.service --run 1s --off 10s --dependencies helper.
 octoserat_service --unit second.service --run 1s --off 10s
 CONFIG
 configure
-config=$home/.config/octoserat/octoserat.conf
 [[ $(stat -c %a "$config") == 600 ]]
 cmp "$home/project.conf" "$config"
 [[ $(ctl is-active "$unit" || :) == inactive ]]
@@ -160,8 +208,8 @@ apt-get -qy install "octoserat=$previous"
 
 # Configure a currently active fixed-time window. No interval may run while
 # the clock service owns the slot; keep it active during upgrade and removal.
-start=$(date -d '10 minutes ago' +%H:%M)
-end=$(date -d '10 minutes' +%H:%M)
+start=$(date -u -d '10 minutes ago' +%H:%M)
+end=$(date -u -d '10 minutes' +%H:%M)
 write_schedule <<CONFIG
 octoserat_service --unit first.service --run 1s --off 10s
 octoserat_timed_service --unit clock.service --schedule daily --start $start --end $end

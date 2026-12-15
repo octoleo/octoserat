@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.1.0 (2026-12-15)
+
+- Manage individual schedule entries with `add`, `update`, `remove`, `enable` and `disable`. Preview changes with `--dry-run`.
+- Inspect entries with `list` and `show`, both supporting `--json`.
+- Serialize schedule edits, validate the complete result and preserve private backups. Retain paused entries in the wizard and idle when no services are enabled.
+- Show local time and the UTC offset in `--check`. Extend the manual and Bash completion for direct commands.
+
 ## 3.0.1 (2026-12-10)
 
 - Remove the standalone migration command and compatibility wrapper.

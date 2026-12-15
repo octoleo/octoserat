@@ -1,4 +1,4 @@
-.TH OCTOSERAT 1 "2026-12-10" "OctoSerat 3.0.1" "User Commands"
+.TH OCTOSERAT 1 "2026-12-15" "OctoSerat 3.1.0" "User Commands"
 .SH NAME
 octoserat \- schedule systemd user services in one exclusive execution slot
 .SH SYNOPSIS
@@ -11,6 +11,24 @@ octoserat \- schedule systemd user services in one exclusive execution slot
 .B octoserat configure
 .RB [ \-\-config
 .IR file " | " \-\-reconfigure " | " \-\-non-interactive ]
+.br
+.B octoserat
+.BR add " | " update
+.BI "\-\-unit " name.service
+.I options
+.RB [ \-\-dry\-run ]
+.br
+.B octoserat
+.BR enable " | " disable " | " remove
+.BI "\-\-unit " name.service
+.RB [ \-\-dry\-run ]
+.br
+.B octoserat list
+.RB [ \-\-json ]
+.br
+.B octoserat show
+.BI "\-\-unit " name.service
+.RB [ \-\-json ]
 .br
 .B octoserat
 .RB [ \-h " | " \-\-help " | " \-\-version ]
@@ -35,6 +53,44 @@ to start and stop declared units.
 Other clients and relationships in the units themselves can also activate
 services independently.
 .SH COMMANDS
+Run direct commands as the scheduler owner. Give the full unit name with
+.BR \-\-unit .
+Mutations accept
+.B \-\-dry\-run
+to validate and display the proposed schedule without saving or contacting
+systemd. A saved change replaces the validated file atomically, keeps a
+private backup of the old file and restarts an already active scheduler.
+This interrupts the current cycle and can start work immediately inside
+an open window. An inactive scheduler stays inactive.
+.TP
+.B add
+Create one primary entry. Specify interval or fixed-time options as
+described under CONFIGURATION. Each primary can appear once.
+.TP
+.B update
+Change the supplied fields and retain the rest. Use
+.B \-\-dependencies \-
+to clear helpers and their delays. Use the wizard to change schedule type.
+Direct edits preserve unrelated declarations. Edit dynamic Bash expressions
+by hand if the manager cannot isolate a single literal declaration.
+.TP
+.BR disable ", " enable
+Pause or resume an entry in the schedule. The unit's systemd enablement
+is unaffected. Resuming an entry rechecks schedule capacity.
+.TP
+.B remove
+Delete one entry. When all entries are disabled or removed, the running
+scheduler stays idle. With no active entries,
+.B \-\-once
+and
+.B \-\-cycles
+return an error.
+.TP
+.BR list ", " show
+List all entries in declaration order or show one entry by unit name.
+Add
+.B \-\-json
+for a JSON array or a single object, respectively.
 .TP
 .B configure
 Create a schedule interactively, edit the current declarations, or append
@@ -88,8 +144,12 @@ A schedule is a Bash file sourced as its owner, including when using
 .BR \-\-check .
 Review files from other projects before importing or checking them.
 The wizard saves the default file with mode 0600.
-Declare at least one primary. Each primary may appear only once and must not
-also be a dependency. Use full systemd user service names ending in
+The manager marks paused entries with
+.B octoserat_disabled
+and records a deliberately cleared schedule with
+.BR octoserat_empty .
+A blank configuration is invalid. A primary cannot also be a dependency.
+Use full systemd user service names ending in
 .BR .service .
 .SS Interval declarations
 .B octoserat_service
@@ -129,6 +189,11 @@ requires
 and
 .BR \-\-end .
 Specify local 24-hour times as HH:MM or HH:MM:SS.
+The scheduler uses the system timezone unless overridden by
+.BR TZ .
+The
+.B \-\-check
+display shows the local clock and UTC offset for the current invocation.
 An earlier end time crosses midnight. Start and end must differ.
 Select one of the following schedules.
 .TP
@@ -175,7 +240,7 @@ Both default to zero. Nonzero delays require a dependency list.
 A timed service entering an already-started window can start its primary only
 if time remains after the required warm-up.
 .SH SERVICE MANAGEMENT
-On startup the scheduler attempts to stop the declared primaries and
+On startup the scheduler attempts to stop the enabled primaries and
 dependencies to establish its starting state. Use a configuration containing
 only units that the scheduler should control.
 A per-user lock prevents a second scheduler using the same lock from
@@ -199,6 +264,22 @@ to apply changes to a running instance. This interrupts its current cycle.
 To stop now and disable automatic startup, use
 .BR "systemctl \-\-user disable \-\-now octoserat.service" .
 .SH EXAMPLES
+Preview a daily window, then inspect all saved entries.
+.PP
+.EX
+octoserat add \-\-unit daily.service \-\-schedule daily \e
+    \-\-start 03:00 \-\-end 03:01 \-\-dry\-run
+octoserat list \-\-json
+.EE
+.PP
+Create an interval entry and adjust just its run duration.
+.PP
+.EX
+octoserat add \-\-unit indexer.service \-\-run 1m \-\-off 10m
+octoserat update \-\-unit indexer.service \-\-run 2m
+octoserat show \-\-unit indexer.service
+.EE
+.PP
 Try the installed example from a user session with no scheduler running.
 It starts a harmless user service, lets it sleep for five seconds, then
 stops it. This leaves the saved schedule unchanged.
@@ -237,6 +318,21 @@ Packaged unit for the systemd user manager.
 .I /usr/share/doc/octoserat/
 Installed README and examples, including the project service and schedule.
 .SH ENVIRONMENT
+.TP
+.B TZ
+Set the timezone of the scheduler process for all fixed windows.
+For a background service, use
+.B systemctl \-\-user edit octoserat.service
+and add the following lines, then restart the scheduler at a suitable break.
+.PP
+.EX
+[Service]
+Environment=TZ=Africa/Windhoek
+.EE
+.PP
+A shell override such as
+.B TZ=Africa/Windhoek octoserat \-\-check
+applies to that invocation only.
 .TP
 .B OCTOSERAT_CONFIG_FILE
 Set the default runtime schedule path.
