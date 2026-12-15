@@ -15,17 +15,34 @@ _octoserat()
                 mapfile -t COMPREPLY < <(compgen -f -- "$cur")
             fi
             return 0 ;;
-        --cycles) return 0 ;; # The argument is a positive integer.
+        --schedule) options=(daily weekly monthly) ;;
+        --day)
+            if [[ " ${COMP_WORDS[*]} " == *' --schedule monthly '* ]]; then
+                options=({1..31})
+            else
+                options=(Monday Tuesday Wednesday Thursday Friday Saturday Sunday)
+            fi ;;
+        # Never source the user's Bash schedule to complete an argument.
+        --cycles|--unit|--run|--off|--max-off|--start|--end|--dependencies|--dependency-startup|--dependency-shutdown)
+            return 0 ;;
+        *)
+            if ((COMP_CWORD == 1)); then
+                options=(configure add update remove enable disable list show)
+                sub=''
+            fi
+            case $sub in
+                configure) options+=(--config --reconfigure --non-interactive --version) ;;
+                add|update)
+                    options+=(--unit --schedule --day --start --end --run --off --max-off
+                              --dependencies --dependency-startup --dependency-shutdown --dry-run) ;;
+                remove|enable|disable) options+=(--unit --dry-run) ;;
+                list) options+=(--json) ;;
+                show) options+=(--unit --json) ;;
+                *) options+=(--config --check --once --cycles --version) ;;
+            esac
+            options+=(--help -h) ;;
     esac
 
-    if ((COMP_CWORD == 1)); then
-        options+=(configure)
-    fi
-    if ((COMP_CWORD > 1)) && [[ $sub == configure ]]; then
-        options+=(--config --reconfigure --non-interactive --version --help -h)
-    else
-        options+=(--config --check --once --cycles --version --help -h)
-    fi
     for option in "${options[@]}"; do
         [[ $option == "$cur"* ]] && COMPREPLY+=("$option")
     done

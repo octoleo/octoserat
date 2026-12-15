@@ -38,6 +38,9 @@ LOCK_FILE="${OCTOSERAT_LOCK_FILE:-${OCTOSERAT_DEFAULT_LOCK_FILE}}"
 declare -a PRIMARY_UNITS=()
 declare -A PRIMARY_INDEX=()
 declare -A PRIMARY_KIND=()
+declare -A DISABLED_UNITS=()
+ALLOW_EMPTY=0
+register_disabled=0
 
 # Interval-service configuration. SERVICE_UNITS preserves interval declaration
 # order and remains the tie-breaker for equal maximum-off deadlines.
@@ -94,11 +97,15 @@ usage() {
     cat <<EOF_USAGE
 Usage: octoserat [OPTIONS]
        octoserat configure [OPTIONS]
+       octoserat {add|update|remove|enable|disable} --unit NAME.service [OPTIONS]
+       octoserat list [--json]
+       octoserat show --unit NAME.service [--json]
 
 Schedule configured systemd user services without primary-service overlap.
 
 Run 'octoserat configure' as the service owner to create or edit the schedule.
 With an existing configuration, no arguments runs the scheduler in the foreground.
+Use 'octoserat add --help' for direct commands. Preview edits with --dry-run.
 
 Options:
   --config FILE   Use FILE instead of ${OCTOSERAT_DEFAULT_CONFIG}
@@ -173,11 +180,15 @@ config_error() {
 register_primary() {
     local unit="$1" kind="$2"
 
-    [[ -z "${PRIMARY_INDEX[$unit]+x}" ]] || {
+    [[ -z "${PRIMARY_INDEX[$unit]+x}${DISABLED_UNITS[$unit]+x}" ]] || {
         config_error "duplicate primary service: $unit"
         return 1
     }
 
+    if [[ ${register_disabled:-0} == 1 ]]; then
+        DISABLED_UNITS["$unit"]=1
+        return 0
+    fi
     PRIMARY_INDEX["$unit"]="${#PRIMARY_UNITS[@]}"
     PRIMARY_KIND["$unit"]="$kind"
     PRIMARY_UNITS+=("$unit")
@@ -296,6 +307,7 @@ octoserat_service() {
     fi
     validate_dependencies "$unit" "$dependencies" || return 1
     register_primary "$unit" interval || return 1
+    [[ ${register_disabled:-0} != 1 ]] || return 0
 
     SERVICE_INDEX["$unit"]="${#SERVICE_UNITS[@]}"
     SERVICE_UNITS+=("$unit")
@@ -415,6 +427,7 @@ octoserat_timed_service() {
     fi
     validate_dependencies "$unit" "$dependencies" || return 1
     register_primary "$unit" timed || return 1
+    [[ ${register_disabled:-0} != 1 ]] || return 0
 
     TIMED_INDEX["$unit"]="${#TIMED_UNITS[@]}"
     TIMED_UNITS+=("$unit")
@@ -427,7 +440,22 @@ octoserat_timed_service() {
     TIMED_DEP_STOP["$unit"]="$dep_stop_seconds"
 }
 
+# Validate and reserve the name without adding the primary or its
+# dependencies to the set of units controlled by the running scheduler.
+octoserat_disabled() {
+    local register_disabled=1
+    case ${1:-} in
+        octoserat_service|octoserat_timed_service) "$@" ;;
+        *) config_error "expected a disabled service declaration" ;;
+    esac
+}
+
+# Distinguish a deliberately cleared schedule from a broken/empty file.
+octoserat_empty() { ALLOW_EMPTY=1; }
+
 reset_configuration() {
+    DISABLED_UNITS=()
+    ALLOW_EMPTY=0
     PRIMARY_UNITS=()
     PRIMARY_INDEX=()
     PRIMARY_KIND=()
@@ -479,7 +507,7 @@ validate_configuration() {
     local unit dependency utilization dependencies
     declare -A primary_units=()
 
-    ((${#PRIMARY_UNITS[@]} > 0)) || {
+    ((${#PRIMARY_UNITS[@]} > 0 || ${#DISABLED_UNITS[@]} > 0 || ALLOW_EMPTY)) || {
         error "configuration contains no OctoSerat service entries"
         return 1
     }
@@ -492,7 +520,7 @@ validate_configuration() {
     for unit in "${PRIMARY_UNITS[@]}"; do
         dependencies="$(dependencies_for "$unit")"
         for dependency in $dependencies; do
-            [[ -z "${primary_units[$dependency]+x}" ]] || {
+            [[ -z "${primary_units[$dependency]+x}${DISABLED_UNITS[$dependency]+x}" ]] || {
                 error "$dependency cannot be both a primary and a dependency"
                 return 1
             }
@@ -518,6 +546,7 @@ load_configuration() {
         return 1
     }
 
+    bash -n -- "$file" || return 1
     reset_configuration
     # This is a trusted user-owned shell configuration.
     # shellcheck disable=SC1090
@@ -1038,6 +1067,13 @@ print_schedule() {
     local unit deps utilization whole decimals detail
 
     printf '%s %s configuration is valid.\n' "$OCTOSERAT_NAME" "$OCTOSERAT_VERSION"
+    printf 'Local clock for this invocation: %s\n' "$(date '+%F %T %Z (%:z)')"
+    if ((${#DISABLED_UNITS[@]})); then
+        printf 'Disabled: %s\n' "${!DISABLED_UNITS[@]}"
+    fi
+    if ((${#PRIMARY_UNITS[@]} == 0)); then
+        printf 'No enabled services. Scheduler idle.\n'
+    fi
 
     if ((${#SERVICE_UNITS[@]} > 0)); then
         printf '\nInterval services\n'
@@ -1105,6 +1141,13 @@ run_scheduler() {
     local timed_info timed_unit timed_start timed_end timed_dispatch
     local next_dispatch=0 interval_status first_interval_pending=1 sleep_seconds
 
+    if ((${#PRIMARY_UNITS[@]} == 0)); then
+        ((cycle_limit == 0)) || { error "no enabled services to run"; return 1; }
+        acquire_lock
+        log "no enabled services; idle until the schedule changes"
+        while ((SHUTDOWN_REQUESTED == 0)); do sleep 3600 || true; done
+        return 0
+    fi
     acquire_lock
     now="$(now_epoch)"
     initialize_schedule "$now"
@@ -1180,6 +1223,10 @@ run_scheduler() {
 main() {
     local check_only=0 cycle_limit=0
 
+    case ${1:-} in
+        add|update|remove|enable|disable|list|show)
+            exec "$OCTOSERAT_PREFIX/lib/octoserat/configure" "$OCTOSERAT_EXECUTABLE" --command "$@" ;;
+    esac
     if [[ ${1:-} == configure ]]; then
         shift
         exec "$OCTOSERAT_PREFIX/lib/octoserat/configure" "$OCTOSERAT_EXECUTABLE" "$@"

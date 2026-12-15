@@ -6,6 +6,7 @@ shopt -s extglob
 
 readonly COMMAND=$1
 shift
+declaration_prefix=""
 readonly CONFIG_DIR="${HOME}/.config/octoserat"
 readonly INSTALLED_CONFIG="${CONFIG_DIR}/octoserat.conf"
 
@@ -21,6 +22,8 @@ declare -A WIZARD_PRIMARY_UNITS=()
 # sources the trusted OctoSerat config with capture functions in place, so the
 # original shell declarations become editable data without needing a parser.
 declare -a EDIT_KIND=()
+declare -a EDIT_LINE=()
+declare -a EDIT_DISABLED=()
 declare -a EDIT_UNIT=()
 declare -a EDIT_RUN=()
 declare -a EDIT_OFF=()
@@ -339,7 +342,8 @@ append_interval_config() {
     local max_off_duration="$5" dependencies="$6" dep_start="$7" dep_stop="$8"
 
     {
-        printf '\noctoserat_service \\\n'
+        printf '\n%s' "${declaration_prefix:-}"
+        printf 'octoserat_service \\\n'
         printf '    --unit %q \\\n' "$unit"
         printf '    --run %q \\\n' "$run_duration"
         printf '    --off %q \\\n' "$off_duration"
@@ -354,7 +358,8 @@ append_timed_config() {
     local start_time="$5" end_time="$6" dependencies="$7" dep_start="$8" dep_stop="$9"
 
     {
-        printf '\noctoserat_timed_service \\\n'
+        printf '\n%s' "${declaration_prefix:-}"
+        printf 'octoserat_timed_service \\\n'
         printf '    --unit %q \\\n' "$unit"
         printf '    --schedule %q \\\n' "$schedule"
         if [[ -n "$day" ]]; then
@@ -369,6 +374,8 @@ append_timed_config() {
 
 reset_edit_entries() {
     EDIT_KIND=()
+    EDIT_LINE=()
+    EDIT_DISABLED=()
     EDIT_UNIT=()
     EDIT_RUN=()
     EDIT_OFF=()
@@ -452,20 +459,51 @@ capture_timed_entry() {
 # config is sourced with capture functions replacing the real scheduler
 # registration functions, preserving declaration order and original values.
 load_edit_entries() {
-    local config_file="$1" unit
-
+    local config_file="$1" unit records line disabled kind count allow_empty=0
+    local -a args=()
     reset_edit_entries
-    octoserat_service() { capture_interval_entry "$@"; }
-    octoserat_timed_service() { capture_timed_entry "$@"; }
-    # shellcheck disable=SC1090
-    source "$config_file"
-    unset -f octoserat_service octoserat_timed_service
-
-    ((${#EDIT_KIND[@]} > 0)) || fail "existing configuration contains no services"
+    records=$(mktemp)
+    TEMP_FILES+=("$records")
+    # A trusted config can set variables like 'dry' or 'action'. Isolate it
+    # from the editor and pass back only literal, NUL-delimited arguments.
+    (
+        octoserat_empty() { printf '%s\0' 0 0 empty 0 >&3; }
+        octoserat_service() {
+            printf '%s\0' "${BASH_LINENO[0]}" 0 octoserat_service "$#" "$@" >&3
+        }
+        octoserat_timed_service() {
+            printf '%s\0' "${BASH_LINENO[0]}" 0 octoserat_timed_service "$#" "$@" >&3
+        }
+        octoserat_disabled() {
+            local declaration=$1
+            shift
+            printf '%s\0' "${BASH_LINENO[0]}" 1 "$declaration" "$#" "$@" >&3
+        }
+        # shellcheck disable=SC1090
+        source "$config_file" >/dev/null
+    ) 3>"$records"
+    while IFS= read -r -d '' line; do
+        IFS= read -r -d '' disabled
+        IFS= read -r -d '' kind
+        IFS= read -r -d '' count
+        if [[ $kind == empty ]]; then allow_empty=1; continue; fi
+        [[ $count =~ ^[1-9][0-9]*$ ]] || fail "expected a service declaration"
+        mapfile -d '' -n "$count" -t args
+        ((${#args[@]} == count)) || fail "incomplete declaration"
+        EDIT_LINE+=("$line")
+        EDIT_DISABLED+=("$disabled")
+        case "$kind" in
+            octoserat_service) capture_interval_entry "${args[@]}" ;;
+            octoserat_timed_service) capture_timed_entry "${args[@]}" ;;
+            *) fail "invalid declaration" ;;
+        esac
+    done < "$records"
+    ((${#EDIT_KIND[@]} > 0 || allow_empty)) || fail "existing configuration contains no services"
 
     WIZARD_PRIMARY_UNITS=()
     for unit in "${EDIT_UNIT[@]}"; do
-        [[ -n "$unit" ]] || fail "existing configuration contains a service without --unit"
+        validate_unit_name "$unit" || fail "invalid service in existing configuration"
+        [[ ! -v 'WIZARD_PRIMARY_UNITS[$unit]' ]] || fail "duplicate primary service: $unit"
         WIZARD_PRIMARY_UNITS["$unit"]=1
     done
 }
@@ -575,7 +613,7 @@ EOF_CONFIG
 
 edit_existing_config() {
     local input_file="$1" output_file="$2"
-    local index old_unit service_type unit dependencies dep_start dep_stop
+    local index old_unit service_type unit dependencies dep_start dep_stop declaration_prefix
     local run_duration off_duration max_off_duration off_seconds max_off_seconds
     local schedule day start_time end_time
 
@@ -588,11 +626,20 @@ edit_existing_config() {
 # This is a trusted shell configuration. Keep it private to your user.
 EOF_CONFIG
 
+    if ((${#EDIT_KIND[@]} == 0)); then
+        echo octoserat_empty >> "$output_file"
+        return 0
+    fi
     log "Editing ${#EDIT_KIND[@]} existing service declaration(s)."
     log "Press Enter at a prompt to keep the value shown in brackets."
 
     for ((index = 0; index < ${#EDIT_KIND[@]}; index++)); do
         old_unit="${EDIT_UNIT[index]}"
+        declaration_prefix=""
+        if ((EDIT_DISABLED[index])); then
+            declaration_prefix="octoserat_disabled "
+            prompt_log "$old_unit remains disabled."
+        fi
         printf '\n' >&2
         prompt_log "Service $((index + 1)) of ${#EDIT_KIND[@]}: $old_unit"
 
@@ -759,10 +806,13 @@ select_configuration() {
     SELECTED_CONFIG="$temp_config"
 }
 
-main() {
-    parse_manager_arguments "$@"
-    ensure_not_root
-    select_configuration
+lock_configuration() {
+    install -d -m 0700 "$CONFIG_DIR"
+    exec {writer_fd}>"$CONFIG_DIR/manager.lock"
+    flock -w 10 "$writer_fd" || fail "another process is editing the schedule"
+}
+
+apply_configuration() {
     if ((CONFIG_CHANGED == 0)); then
         "$COMMAND" --config "$SELECTED_CONFIG" --check || fail "configuration validation failed"
     fi
@@ -773,6 +823,20 @@ main() {
     log "Configuration: $INSTALLED_CONFIG"
     log "Validate: octoserat --check"
     log "Start at login: systemctl --user enable --now octoserat.service"
+}
+
+main() {
+    if [[ ${1:-} == --command ]]; then
+        shift
+        source "${BASH_SOURCE[0]%/*}/commands"
+        manage_schedule "$@"
+    else
+        parse_manager_arguments "$@"
+        ensure_not_root
+        lock_configuration
+        select_configuration
+        apply_configuration
+    fi
 }
 
 main "$@"

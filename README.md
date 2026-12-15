@@ -42,7 +42,8 @@ Installation does not start any managed service.
 
 ## Configure and start your first schedule
 
-Run the following in a login session **as the user who owns the services**.
+Run the wizard below or [add a service directly](#manage-one-service-from-the-command-line)
+in a login session **as the user who owns the services**.
 Use `systemctl --user list-unit-files --type=service` to find the exact name of
 your project's unit. If you have no unit yet, the [five-second example](#use-octoserat-in-a-project)
 lets you try the scheduler with a harmless service.
@@ -74,6 +75,45 @@ A systemd user manager normally starts at login. If an account should run
 its enabled user units from boot and after logout, run
 `loginctl enable-linger "$USER"`. This changes the account-wide behavior. Your system may require
 administrator authorization.
+
+## Manage one service from the command line
+
+OctoSerat 3.1.0 can create your first schedule or edit a single entry without
+opening the wizard. Run these commands as the service owner. For example,
+preview a daily window for an existing Octork dry-run task named `sample`.
+
+```bash
+octoserat add --unit octork-dry@sample.service \
+    --schedule daily --start 03:00 --end 03:01 --dry-run
+```
+
+`--dry-run` validates the proposed configuration without saving it or
+contacting systemd. Remove that flag to save the window. The
+`octork-dry@` unit itself performs an Octork dry run when scheduled.
+OctoSerat reserves the entire window even if the service exits early.
+
+For interval rotation, supply `--run` and `--off`. To change only the
+duration, provide just that field to `update`.
+
+```bash
+octoserat add --unit indexer.service --run 1m --off 10m
+octoserat update --unit indexer.service --run 2m
+octoserat show --unit indexer.service --json
+octoserat list
+```
+
+Each primary unit can appear once, including disabled entries. Use distinct
+instances for different windows. To remove helpers and their delays, pass
+`--dependencies -` to `update`. Interval and fixed-time options cannot be mixed.
+For a change of schedule type, use the wizard.
+
+**Saving a change restarts an active scheduler.** This interrupts its
+current cycle and may immediately start work in an open window. An inactive
+scheduler stays inactive. OctoSerat validates the whole schedule, makes a
+private backup of the previous file and replaces it atomically. Unchanged
+entries need no backup or restart. For custom Bash files, direct edits
+target a single literal declaration and preserve the surrounding lines.
+Edit dynamic declarations in the source file if the command refuses them.
 
 ## Upgrade or uninstall with APT
 
@@ -169,7 +209,14 @@ GNU core utilities. APT resolves the package dependencies.
 OctoSerat sources the configuration as Bash code under the scheduling user's
 identity. Import only trusted files. The wizard installs a private copy with
 mode `0600`. A configuration can mix any number of `octoserat_service` and
-`octoserat_timed_service` declarations, with at least one primary service.
+`octoserat_timed_service` declarations. The manager wraps paused entries in
+`octoserat_disabled` and records an intentionally cleared schedule with
+`octoserat_empty`. A blank file is invalid.
+
+`octoserat disable` and `octoserat enable` affect only the schedule. They
+leave systemd's enablement settings alone. If all entries are disabled or
+removed, the running scheduler stays idle. With no enabled entries,
+`--once` and `--cycles` report an error.
 
 Run `octoserat configure` to change a schedule. The wizard offers the current
 values as defaults, lets you append new declarations and validates the whole
@@ -247,7 +294,23 @@ held back.
 ## Fixed-time services
 
 Fixed-time services take exclusive priority over interval services. They use
-local system time and can repeat daily, weekly, or monthly.
+the scheduler process's local clock and can repeat daily, weekly, or monthly.
+The system timezone applies unless the process has a `TZ` override.
+`octoserat --check` shows the local time, zone and UTC offset of the current
+invocation. The background scheduler may have a different environment.
+
+To keep the schedule on Central Africa Time on a UTC server, run
+`systemctl --user edit octoserat.service` and add the following override.
+
+```ini
+[Service]
+Environment=TZ=Africa/Windhoek
+```
+
+Preview the clock with `TZ=Africa/Windhoek octoserat --check`. Apply the
+override at a suitable break with
+`systemctl --user try-restart octoserat.service`. This setting covers every
+window in the scheduler, leaving the server's system timezone unchanged.
 
 ### Every day
 
@@ -394,7 +457,7 @@ All duration calculations use Bash integer arithmetic.
 Whenever OctoSerat starts, it:
 
 1. Loads and validates the configuration.
-2. Stops only configured primary and dependency units to establish a clean
+2. Stops only enabled schedule entries and their dependencies to establish a clean
    starting state.
 3. Checks whether a fixed-time window currently owns the slot.
 4. Runs that fixed service immediately when a window is active.
@@ -450,6 +513,13 @@ options.
 | Command | Effect |
 | --- | --- |
 | `octoserat` | Run the configured schedule in the foreground |
+| `octoserat add --unit NAME.service` | Add an interval or fixed window using the timing options above |
+| `octoserat update --unit NAME.service` | Edit the specified fields of one entry |
+| `octoserat disable --unit NAME.service` | Pause a schedule entry and retain its settings |
+| `octoserat enable --unit NAME.service` | Resume a paused entry after validation |
+| `octoserat remove --unit NAME.service` | Delete one entry from the schedule |
+| `octoserat list [--json]` | List all entries in order, optionally as a JSON array |
+| `octoserat show --unit NAME.service [--json]` | Inspect an entry, optionally as a JSON object |
 | `octoserat configure` | Create, edit or extend the current user's schedule |
 | `octoserat configure --reconfigure` | Offer to edit existing declarations by default |
 | `octoserat configure --non-interactive` | Validate and preserve an existing default schedule without opening the wizard |
@@ -461,7 +531,8 @@ options.
 
 ## Development and distribution
 
-From a checkout with Bash, Make and the Debian package-building tools:
+From a checkout with Bash, Make and the Debian package-building tools,
+run the commands below. The JSON tests also need `jq` at test time.
 
 ```bash
 make check

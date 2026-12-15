@@ -9,6 +9,7 @@ readonly TEST_FILES=(
     "${TEST_DIR}/test_scheduler.sh"
     "${TEST_DIR}/test_cli.sh"
     "${TEST_DIR}/test_manager.sh"
+    "${TEST_DIR}/test_commands.sh"
 )
 
 printf 'OctoSerat Bash test suite\n'

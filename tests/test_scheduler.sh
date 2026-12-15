@@ -336,6 +336,18 @@ test_overlapping_fixed_windows_choose_first_declared() {
     assert_eq first.service "$unit"
 }
 
+test_daily_follows_scheduler_timezone() {
+    local now slot
+    reset_configuration
+    octoserat_timed_service --unit sample.service --schedule daily --start 03:00 --end 03:01
+    now=$(date -u -d '2026-12-15 00:00' +%s)
+    slot=$(TZ=Africa/Windhoek timed_next_start sample.service "$now")
+    assert_eq '01:00' "$(date -u -d "@$slot" +%R)"
+    slot=$(TZ=UTC timed_next_start sample.service "$now")
+    assert_eq '03:00' "$(date -u -d "@$slot" +%R)"
+}
+
+run_test "daily time follows scheduler TZ" test_daily_follows_scheduler_timezone
 run_test "earliest deadline wins" test_earliest_deadline_wins
 run_test "declaration order breaks tie" test_declaration_order_breaks_deadline_tie
 run_test "none eligible returns wait" test_none_eligible_returns_wait
