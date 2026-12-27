@@ -25,8 +25,16 @@ key's full primary fingerprint against the
 `D7AACCAC6EDB97EF1906EB46248D29AAC16BBD7F`, and use the source's
 `Signed-By` keyring. From a trusted source checkout,
 `sudo bash scripts/configure-vdm-apt.sh` performs the same enrollment and
-checks that fingerprint before installing the key. The Bash package is architecture-independent. The tested
-APT installation path uses the Ubuntu amd64 index.
+checks that fingerprint before installing the key. The Bash package is
+architecture-independent. We test installation on Ubuntu amd64.
+
+Even for a package marked `all`, use the native architecture shown by
+`dpkg --print-architecture`. On amd64, check the OctoLeo entry in
+`/etc/apt/sources.list.d/` to avoid requests for the `i386` index.
+Keep the existing suite and keyring and use only one source.
+
+- In the website’s `.sources` block, add `Architectures: amd64` above `Signed-By:` if missing.
+- In `gitea.list`, put `arch=amd64` before `signed-by=` inside the brackets on the OctoLeo line.
 
 ```bash
 sudo apt update
