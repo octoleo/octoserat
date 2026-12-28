@@ -515,6 +515,24 @@ test_interactive_stage_preview() {
     assert_eq 2 "$(grep -c '^octoserat_stage' "$config")"
 }
 
+test_repair_incompatible_link() {
+    local home_dir output config input
+    home_dir=$(mktemp -d)
+    trap 'rm -rf "$home_dir"' RETURN
+    input=$'1\nfirst.service\n\n1m\n9m\n\n\ny\n'
+    input+=$'1\nsecond.service\n+\nLinked\n3m\n9m\n\nfirst.service\n\nn\ny\n'
+    # Keep the first service. Correct the second interval to the same period.
+    input+=$(printf '%s\n' '' '' '' '' '' '' '' '' \
+        '' '' '' '' 7m 7m '' '' y)
+    output=$(run_manager "$home_dir" "$input"$'\n' 2>&1)
+    assert_contains "$output" 'timing change required'
+    config="$home_dir/.config/octoserat/octoserat.conf"
+    assert_contains "$(<"$config")" '--sync-with first.service'
+    assert_contains "$(<"$config")" '--off 7m'
+    assert_eq 1 "$(grep -c '^octoserat_stage' "$config")"
+    assert_eq 0 "$(find "$home_dir" -name '*.bak' | wc -l)"
+}
+
 test_primary_prompt_separator() {
     local home_dir output
     home_dir=$(mktemp -d)
@@ -524,12 +542,15 @@ test_primary_prompt_separator() {
         HOME="$home_dir" CLI="$ROOT_DIR/src/octoserat" \
         timeout 8 script -qec 'exec "$CLI" configure' /dev/null)
     assert_contains "$output" 'Primary user service: '
+    assert_contains "$output" 'Preferred off time: '
+    assert_not_contains "$output" '?: '
     assert_contains "$output" 'Save this schedule?'
     [[ ! -e $home_dir/.config/octoserat/octoserat.conf ]] || fail 'cancelled save'
 }
 
 run_test "wizard previews, cancels and retains stage names, links and custom content" test_interactive_stage_preview
 run_test "primary service prompt separates pasted input" test_primary_prompt_separator
+run_test "wizard repairs incompatible links without losing other answers" test_repair_incompatible_link
 run_test "interactive install without dependencies" test_interactive_install_without_dependencies
 run_test "interactive install with dependencies" test_interactive_install_with_dependencies
 run_test "interactive loop adds services" test_interactive_loop_adds_multiple_services

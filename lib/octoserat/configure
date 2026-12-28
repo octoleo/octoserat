@@ -657,6 +657,30 @@ prompt_stage() {
     done
 }
 
+# Give immediate feedback for a pair. The scheduler checks the complete
+# group (including incoming links and shared warm-up) before confirmation.
+compatible_pair() {
+    local a=$1 b=$2 run_a run_b start_a start_b day_a day_b
+    if ((EDIT_DISABLED[a] || EDIT_DISABLED[b])); then return 0; fi
+    if [[ ${EDIT_KIND[a]} == interval ]]; then
+        run_a=$(parse_duration "${EDIT_RUN[a]}")
+        run_b=$(parse_duration "${EDIT_RUN[b]}")
+        ((run_a + $(parse_duration "${EDIT_OFF[a]}") <= run_b + $(parse_duration "${EDIT_MAX_OFF[b]}") &&
+          run_b + $(parse_duration "${EDIT_OFF[b]}") <= run_a + $(parse_duration "${EDIT_MAX_OFF[a]}")))
+        return
+    fi
+    [[ ${EDIT_SCHEDULE[a],,} == "${EDIT_SCHEDULE[b],,}" ]] || return 1
+    day_a=${EDIT_DAY[a]}
+    day_b=${EDIT_DAY[b]}
+    if [[ ${EDIT_SCHEDULE[a],,} == weekly ]]; then
+        day_a=$(normalize_weekday "$day_a")
+        day_b=$(normalize_weekday "$day_b")
+    fi
+    start_a=${EDIT_START[a]}
+    start_b=${EDIT_START[b]}
+    [[ $day_a == "$day_b" && ( $start_a == "$start_b" || $start_a:00 == "$start_b" || $start_b:00 == "$start_a" ) ]]
+}
+
 prompt_link() {
     local index=$1 i answer current=${EDIT_SYNC[$1]} details disabled
     local -A choices=()
@@ -676,6 +700,7 @@ prompt_link() {
         fi
         disabled=''
         if ((EDIT_DISABLED[i])); then disabled=' (disabled)'; fi
+        if ! compatible_pair "$index" "$i"; then details+=" (timing change required)"; fi
         printf '  %s  %s%s  %s\n' "${EDIT_STAGE[i]}" "${EDIT_UNIT[i]}" "$disabled" "$details" >&2
         choices[${EDIT_UNIT[i]}]=1
     done
@@ -714,10 +739,10 @@ prompt_entry() {
             run=${EDIT_RUN[index]:-1m}
             off=${EDIT_OFF[index]:-10m}
         fi
-        run="$(prompt_duration 'How long should it run?' "$run" true)"
-        off="$(prompt_duration 'Preferred off time?' "$off" false)"
+        run="$(prompt_duration 'Run duration' "$run" true)"
+        off="$(prompt_duration 'Preferred off time' "$off" false)"
         while true; do
-            max_off="$(prompt_duration 'Maximum off time?' "${EDIT_MAX_OFF[index]:-$off}" false)"
+            max_off="$(prompt_duration 'Maximum off time' "${EDIT_MAX_OFF[index]:-$off}" false)"
             if (($(parse_duration "$max_off") >= $(parse_duration "$off"))); then break; fi
             prompt_log "Maximum off time must be at least the preferred off time."
         done
@@ -755,8 +780,8 @@ prompt_entry() {
 
     dependencies="$(prompt_dependencies "$unit" "${EDIT_DEPENDENCIES[index]-}")"
     if [[ -n $dependencies ]]; then
-        dep_start="$(prompt_duration 'How long before the primary should dependencies start?' "${EDIT_DEP_START[index]:-0}" false)"
-        dep_stop="$(prompt_duration 'Delay before stopping dependencies?' "${EDIT_DEP_STOP[index]:-0}" false)"
+        dep_start="$(prompt_duration 'Dependency warm-up before primary start' "${EDIT_DEP_START[index]:-0}" false)"
+        dep_stop="$(prompt_duration 'Delay before stopping dependencies' "${EDIT_DEP_STOP[index]:-0}" false)"
     fi
     EDIT_DEPENDENCIES[index]=$dependencies
     EDIT_DEP_START[index]=$dep_start
@@ -810,13 +835,20 @@ edit_existing_config() {
 
 preview_wizard() {
     local id
-    local -a expected=("${EDIT_UNIT[@]}")
-    reload_proposal "$SELECTED_CONFIG"
-    [[ "${expected[*]}" == "${EDIT_UNIT[*]}" ]] || fail "cannot safely edit this dynamic configuration"
-    for id in "${CHANGED_STAGES[@]}"; do
-        write_stage "$SELECTED_CONFIG" "$id" "${NEW_STAGE_NAME[$id]}"
+    local -a expected
+    while true; do
+        expected=("${EDIT_UNIT[@]}")
+        reload_proposal "$SELECTED_CONFIG"
+        [[ "${expected[*]}" == "${EDIT_UNIT[*]}" ]] || fail "cannot safely edit this dynamic configuration"
+        for id in "${CHANGED_STAGES[@]}"; do
+            write_stage "$SELECTED_CONFIG" "$id" "${NEW_STAGE_NAME[$id]}"
+        done
+        if "$COMMAND" --config "$SELECTED_CONFIG" --check >/dev/null; then break; fi
+        prompt_yes_no 'Correct the proposed schedule using these answers?' y || fail "invalid schedule discarded"
+        CHANGED_STAGES=()
+        NEW_STAGE_NAME=()
+        edit_existing_config "$SELECTED_CONFIG" "$SELECTED_CONFIG"
     done
-    "$COMMAND" --config "$SELECTED_CONFIG" --check >/dev/null || fail "proposed schedule is invalid"
     log "Schedule preview"
     print_stages 0
     print_entries 0

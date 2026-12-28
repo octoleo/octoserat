@@ -198,6 +198,12 @@ after one minute and the report after three. At 03:00 the independent
 trigger can interrupt the report without stopping the display. If a stage
 is busy, the next linked start may have to wait.
 
+Start requests go to systemd together. Systemd can still accept one and
+reject another. If a service operation fails, OctoSerat stops managed
+primaries across the scheduler before releasing their helpers and exits
+with an error. The packaged scheduler restarts after five seconds. A
+trigger already recorded for this occurrence stays claimed.
+
 - **Intervals** need a common repeat period. Each permits a range from
   `run + off` to `run + max-off`. The ranges must overlap for the entire
   group. For a fixed period, subtract each run duration from that period to
@@ -624,6 +630,12 @@ OctoSerat follows the same steps on each stage.
 3. Resolve equal deadlines by top-to-bottom interval config order.
 4. Wait for the next eligible service or fixed-time takeover if nothing
    can start yet.
+
+For a linked group, the latest preferred start among its members determines
+eligibility and the earliest maximum-off deadline sets priority. OctoSerat
+subtracts the longest warm-up from both times. If a winning group is waiting
+for another interval to finish, it can hold a participating stage idle so
+the linked services get a chance to start together.
 
 All duration calculations use Bash integer arithmetic.
 

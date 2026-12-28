@@ -9,7 +9,7 @@ declare -A WARM=() COOL=() HELPERS=()
 declare -A PREPARING=()
 TIMER_PID=""
 
-# wake_at, changed and admitted are local to the enclosing run loop.
+# next_wake, changed and admitted are local to the enclosing run loop.
 wake_at() {
     if ((next_wake == 0 || $1 < next_wake)); then next_wake=$1; fi
 }
@@ -189,7 +189,7 @@ wait_for_event() {
         fi
     done
     if ((next_wake)); then
-        delay=$((next_wake - $(now_epoch)))
+        delay=$((next_wake - EPOCHSECONDS))
         ((delay > 0)) || return 0
         sleep "$delay" &
         TIMER_PID=$!
@@ -215,10 +215,11 @@ wait_for_event() {
 # admission, but after launch each window has its own end and triggers wait
 # for actual completion.
 calendar_slot() {
-    local group=$1 start unit end expires=0 pending=1
+    local group=$1 start unit end expires pending lookup
     if [[ -n ${OCCURRENCE[$group]+x} ]] && ((now < EXPIRES[$group])); then return 0; fi
-    start=$(timed_recent_start "$group" "$now") || return 1
-    while :; do
+    for lookup in timed_recent_start timed_next_start; do
+        start=$("$lookup" "$group" "$now") || return 1
+        expires=0 pending=1
         for unit in ${GROUP_MEMBERS[$group]}; do
             end=$(timed_window_end "$unit" "$start") || return 1
             WINDOW_END[$unit]=$end
@@ -227,20 +228,16 @@ calendar_slot() {
                 pending=0
             fi
         done
-        if ((expires > now && pending && start > ${DISPATCHED[$group]:-0})); then break; fi
-        start=$(timed_next_start "$group" "$now") || return 1
-        # A bad claim or a clock rewind must never spin on the next slot.
-        if ((start <= ${OCCURRENCE[$group]:-0} || start <= ${DISPATCHED[$group]:-0})); then
+        if ((expires > now && pending && start > ${DISPATCHED[$group]:-0})); then
             OCCURRENCE[$group]=$start
-            EXPIRES[$group]=$start
+            EXPIRES[$group]=$expires
             return 0
         fi
-        expires=0
-        pending=1
-        OCCURRENCE[$group]=$start
     done
+    # If neither occurrence can be claimed, skip the next warm-up and
+    # recompute at its scheduled start. Never spin on damaged trigger state.
     OCCURRENCE[$group]=$start
-    EXPIRES[$group]=$expires
+    EXPIRES[$group]=$start
 }
 
 reserve_group() {
@@ -262,8 +259,17 @@ reserve_group() {
 }
 
 cancel_preparation() {
-    local group=$1 unit
-    for unit in ${GROUP_MEMBERS[$group]}; do PHASE[$unit]=release; done
+    local group=$1 unit last
+    for unit in ${GROUP_MEMBERS[$group]}; do
+        # A Type=oneshot helper may still be starting. Interrupt our wait
+        # and issue a stop through normal reverse-order release. A running
+        # helper with other owners is left alone.
+        last=${HELD[$unit]##* }
+        if [[ -n $last && -n ${PENDING[$last]+x} && ${USERS[$last]} == 1 ]]; then
+            cancel_client "$last"
+        fi
+        PHASE[$unit]=release
+    done
     unset 'PREPARING[$group]'
     admitted=$((admitted - 1))
     changed=1

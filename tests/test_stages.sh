@@ -179,6 +179,49 @@ test_warmup_interruption() {
     assert_eq 1 "$(grep -c ' start one.service' <<< "$events")"
 }
 
+test_pending_helper_takeover() {
+    simulate
+    octoserat_service --unit one.service --run 5 --off 20 --dependencies help.service
+    octoserat_service --unit two.service --stage B --run 5 --off 20 --sync-with one.service
+    octoserat_timed_service --unit clock.service --schedule daily --start 00:00:02 --end 00:00:08
+    duration[start:help.service]=10
+    validate_configuration
+    run_scheduler 1
+    expect_event 0 start help.service
+    expect_event 2 stop help.service
+    expect_event 2 start clock.service
+    expect_event 8 stop clock.service
+    assert_not_contains "$events" ' start one.service'
+    assert_not_contains "$events" ' start two.service'
+}
+
+# Exercise real child processes and cleanup too. Neither a failed linked
+# start nor its peer may leave a primary running or leak the shared helper.
+test_failed_client() {
+    local home output
+    home=$(mktemp -d "$tmp/failure.XXXXXXXX")
+    cat > "$home/systemctl" <<'STUB'
+#!/usr/bin/env bash
+[[ $1 == --user ]] || exit 2
+echo "$2 ${!#}" >> "$HOME/actions"
+if [[ $2 == start && ${!#} == broken.service ]]; then exit 7; fi
+STUB
+    chmod +x "$home/systemctl"
+    cat > "$home/schedule" <<'SCHEDULE'
+octoserat_service --unit working.service --run 1m --off 1m --dependencies shared.service
+octoserat_service --unit broken.service --run 1m --off 1m --dependencies shared.service --stage B --sync-with working.service
+SCHEDULE
+    if output=$(PATH="$home:$PATH" HOME="$home" timeout 12 "$TEST_DIR/../src/octoserat" \
+        --config "$home/schedule" --once 2>&1); then fail 'lost failed systemctl start'; fi
+    assert_contains "$output" 'start failed for broken.service (systemctl exit 7)'
+    assert_eq 1 "$(grep -c '^start shared.service$' "$home/actions")"
+    assert_eq 2 "$(grep -c '^stop working.service$' "$home/actions")" 'normalization and cleanup'
+    assert_eq 2 "$(grep -c '^stop broken.service$' "$home/actions")" 'normalization and cleanup'
+    assert_eq 'stop shared.service' "$(tail -1 "$home/actions")"
+}
+
+run_test 'failed linked start unwinds all managed units and helpers' test_failed_client
+run_test 'pending helper cannot block a timed takeover' test_pending_helper_takeover
 run_test 'independent stages overlap, each keeps its own rotation' test_independent
 run_test 'linked repeat, overlapping helpers and independent stop delays' test_sync_repeat
 run_test 'fixed-time priority and trigger takeovers stay on their own stage' test_cross_stage_takeover
