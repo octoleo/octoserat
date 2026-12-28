@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.0.0 (2026-12-28)
+
+- Run independent stages under one scheduler. Each stage has its own interval rotation, capacity check and priority for fixed windows and triggers. All existing entries default to Stage A without rewriting the schedule.
+- Create stages with stable letter IDs and optional names. Rename a stage or move any service with the wizard or command line. Inspect stages, assignments and links with `--check` and the JSON commands.
+- Link selected services across stages with `--sync-with`. Coordinate dependency warm-up and start requests while letting each service finish independently. Keep shared helpers running until the last user releases them.
+- Fix the missing space after the primary service prompt, offer stage and link choices, and show a preview before saving wizard changes.
+- Require Bash 5.1 or later for the multi-stage scheduler. Ubuntu Noble and Resolute both meet this requirement.
+
 ## 3.2.0 (2026-12-15)
 
 - Add recurring `--trigger` times for jobs that exit on their own. Choose option 3 in the wizard or use `octoserat add --unit report.service --trigger 03:00` for a daily job.

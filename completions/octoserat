@@ -23,17 +23,27 @@ _octoserat()
                 options=(Monday Tuesday Wednesday Thursday Friday Saturday Sunday)
             fi ;;
         # Never source the user's Bash schedule to complete an argument.
-        --cycles|--unit|--run|--off|--max-off|--trigger|--start|--end|--dependencies|--dependency-startup|--dependency-shutdown)
+        --cycles|--unit|--stage|--sync-with|--id|--name|--run|--off|--max-off|--trigger|--start|--end|--dependencies|--dependency-startup|--dependency-shutdown)
             return 0 ;;
         *)
             if ((COMP_CWORD == 1)); then
-                options=(configure add update remove enable disable list show)
+                options=(configure add update remove enable disable list show stage)
                 sub=''
             fi
             case $sub in
                 configure) options+=(--config --reconfigure --non-interactive --version) ;;
+                stage)
+                    if ((COMP_CWORD == 2)); then
+                        options+=(list add rename)
+                    else
+                        case ${COMP_WORDS[2]} in
+                            list) options+=(--json) ;;
+                            add) options+=(--name --dry-run) ;;
+                            rename) options+=(--id --name --dry-run) ;;
+                        esac
+                    fi ;;
                 add|update)
-                    options+=(--unit --dependencies --dependency-startup --dependency-shutdown --dry-run)
+                    options+=(--unit --stage --sync-with --dependencies --dependency-startup --dependency-shutdown --dry-run)
                     case $seen in
                         *' --trigger '*) options+=(--schedule --day) ;;
                         *' --start '*|*' --end '*) options+=(--schedule --day --start --end) ;;

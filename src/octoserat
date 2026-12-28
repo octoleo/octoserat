@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# OctoSerat - exclusive scheduler for systemd user services.
+# OctoSerat - per-stage scheduler for systemd user services.
 #
 # OctoSerat manages two kinds of primary service:
 #   1. Interval services that rotate according to run/off durations.
@@ -8,9 +8,8 @@
 #      time windows or until a triggered service exits.
 #
 # Every systemd operation is explicitly scoped to the current user's manager
-# through `systemctl --user`. The sequential scheduler and its fixed-time
-# preemption rules ensure that two configured primary services never run at the
-# same time.
+# through `systemctl --user`. Each stage reserves one slot for the primary
+# and its dependencies. Separate stages can overlap.
 
 set -Eeuo pipefail
 
@@ -36,11 +35,22 @@ CONFIG_FILE="${OCTOSERAT_CONFIG_FILE:-${OCTOSERAT_DEFAULT_CONFIG}}"
 RUNTIME_DIR="${OCTOSERAT_RUNTIME_DIR:-${OCTOSERAT_DEFAULT_RUNTIME_DIR}}"
 LOCK_FILE="${OCTOSERAT_LOCK_FILE:-${OCTOSERAT_DEFAULT_LOCK_FILE}}"
 
+source "$OCTOSERAT_PREFIX/lib/octoserat/stages"
+
 # All configured primary units, in top-to-bottom declaration order.
 declare -a PRIMARY_UNITS=()
 declare -A PRIMARY_INDEX=()
 declare -A PRIMARY_KIND=()
 declare -A DISABLED_UNITS=()
+declare -A UNIT_STAGE=()
+declare -A UNIT_SYNC=()
+# Each enabled primary belongs to one group, possibly just itself. The first
+# member in declaration order identifies it, independent of link direction.
+declare -A SYNC_GROUP=()
+declare -A GROUP_MEMBERS=()
+declare -A GROUP_WARMUP=()
+declare -A GROUP_PERIOD=()
+declare -A STAGE_UTILIZATION=()
 ALLOW_EMPTY=0
 register_disabled=0
 
@@ -100,10 +110,11 @@ usage() {
 Usage: octoserat [OPTIONS]
        octoserat configure [OPTIONS]
        octoserat {add|update|remove|enable|disable} --unit NAME.service [OPTIONS]
+       octoserat stage {list|add|rename} [OPTIONS]
        octoserat list [--json]
        octoserat show --unit NAME.service [--json]
 
-Schedule configured systemd user services without primary-service overlap.
+Schedule configured systemd user services with one primary per stage.
 
 Run 'octoserat configure' as the service owner to create or edit the schedule.
 With an existing configuration, no arguments runs the scheduler in the foreground.
@@ -112,8 +123,8 @@ Use 'octoserat add --help' for direct commands. Preview edits with --dry-run.
 Options:
   --config FILE   Use FILE instead of ${OCTOSERAT_DEFAULT_CONFIG}
   --check         Validate and display the effective schedule
-  --once          Run one primary lifecycle, then exit
-  --cycles COUNT  Run COUNT primary lifecycles, then exit
+  --once          Run one primary or synchronized group, then exit
+  --cycles COUNT  Run COUNT dispatches across all stages, then exit
   --version       Print the version
   -h, --help      Show this help
 EOF_USAGE
@@ -180,13 +191,20 @@ config_error() {
 }
 
 register_primary() {
-    local unit="$1" kind="$2"
+    local unit="$1" kind="$2" stage="$3" sync="$4"
 
     [[ -z "${PRIMARY_INDEX[$unit]+x}${DISABLED_UNITS[$unit]+x}" ]] || {
         config_error "duplicate primary service: $unit"
         return 1
     }
 
+    register_stage "$stage" || return 1
+    if [[ -n $sync ]] && { ! validate_unit_name "$sync" || [[ $sync == "$unit" ]]; }; then
+        config_error "$unit requires a different primary service for --sync-with"
+        return 1
+    fi
+    UNIT_STAGE[$unit]=$stage
+    UNIT_SYNC[$unit]=$sync
     if [[ ${register_disabled:-0} == 1 ]]; then
         DISABLED_UNITS["$unit"]=1
         return 0
@@ -220,24 +238,31 @@ validate_dependencies() {
 # Register one interval service from the sourced shell configuration.
 #
 # Required: --unit, --run, --off
-# Optional: --max-off, --dependencies, --dependency-startup,
+# Optional: --stage, --sync-with, --max-off, --dependencies, --dependency-startup,
 #           --dependency-shutdown
 #
 # Dependency options are omitted completely when a service has none.
 octoserat_service() {
     local unit="" run_value="" off_value="" max_off_value=""
+    local stage="" sync=""
     local dependencies="" dep_start_value="0" dep_stop_value="0"
     local run_seconds off_seconds max_off_seconds dep_start_seconds dep_stop_seconds
 
     while (($# > 0)); do
         case "$1" in
-            --unit|--run|--off|--max-off|--dependencies|--dependency-startup|--dependency-shutdown)
+            --unit|--stage|--sync-with|--run|--off|--max-off|--dependencies|--dependency-startup|--dependency-shutdown)
                 (($# >= 2)) || {
                     config_error "missing value after $1"
                     return 1
                 }
                 case "$1" in
                     --unit) unit="$2" ;;
+                    --stage)
+                        [[ -z $stage && -n $2 ]] || { config_error "expected one stage ID"; return 1; }
+                        stage=$2 ;;
+                    --sync-with)
+                        [[ -z $sync && -n $2 ]] || { config_error "expected one synchronization peer"; return 1; }
+                        sync=$2 ;;
                     --run) run_value="$2" ;;
                     --off) off_value="$2" ;;
                     --max-off) max_off_value="$2" ;;
@@ -308,7 +333,7 @@ octoserat_service() {
         return 1
     fi
     validate_dependencies "$unit" "$dependencies" || return 1
-    register_primary "$unit" interval || return 1
+    register_primary "$unit" interval "${stage:-A}" "$sync" || return 1
     [[ ${register_disabled:-0} != 1 ]] || return 0
 
     SERVICE_INDEX["$unit"]="${#SERVICE_UNITS[@]}"
@@ -325,7 +350,7 @@ octoserat_service() {
 #
 # Required: --unit, --schedule and either --trigger or both --start and --end
 # Required for weekly/monthly: --day
-# Optional: --dependencies, --dependency-startup, --dependency-shutdown
+# Optional: --stage, --sync-with, --dependencies, --dependency-startup, --dependency-shutdown
 #
 # Examples:
 #   --schedule daily   --trigger 03:00
@@ -336,19 +361,26 @@ octoserat_service() {
 # An end time earlier than the start time means the window crosses midnight.
 octoserat_timed_service() {
     local unit="" schedule="" day_value="" start_time="" end_time=""
+    local stage="" sync=""
     local dependencies="" dep_start_value="0" dep_stop_value="0"
     local normalized_day="" dep_start_seconds dep_stop_seconds trigger=""
     local has_trigger=0 has_window=0
 
     while (($# > 0)); do
         case "$1" in
-            --unit|--schedule|--day|--trigger|--start|--end|--dependencies|--dependency-startup|--dependency-shutdown)
+            --unit|--stage|--sync-with|--schedule|--day|--trigger|--start|--end|--dependencies|--dependency-startup|--dependency-shutdown)
                 (($# >= 2)) || {
                     config_error "missing value after $1"
                     return 1
                 }
                 case "$1" in
                     --unit) unit="$2" ;;
+                    --stage)
+                        [[ -z $stage && -n $2 ]] || { config_error "expected one stage ID"; return 1; }
+                        stage=$2 ;;
+                    --sync-with)
+                        [[ -z $sync && -n $2 ]] || { config_error "expected one synchronization peer"; return 1; }
+                        sync=$2 ;;
                     --schedule) schedule="${2,,}" ;;
                     --day) day_value="$2" ;;
                     --trigger) trigger="$2"; ((has_trigger += 1)) ;;
@@ -440,7 +472,7 @@ octoserat_timed_service() {
         return 1
     fi
     validate_dependencies "$unit" "$dependencies" || return 1
-    register_primary "$unit" timed || return 1
+    register_primary "$unit" timed "${stage:-A}" "$sync" || return 1
     [[ ${register_disabled:-0} != 1 ]] || return 0
 
     TIMED_INDEX["$unit"]="${#TIMED_UNITS[@]}"
@@ -468,6 +500,14 @@ octoserat_disabled() {
 octoserat_empty() { ALLOW_EMPTY=1; }
 
 reset_configuration() {
+    reset_stages
+    UNIT_STAGE=()
+    UNIT_SYNC=()
+    SYNC_GROUP=()
+    GROUP_MEMBERS=()
+    GROUP_WARMUP=()
+    GROUP_PERIOD=()
+    STAGE_UTILIZATION=()
     DISABLED_UNITS=()
     ALLOW_EMPTY=0
     PRIMARY_UNITS=()
@@ -495,17 +535,110 @@ reset_configuration() {
     CONFIG_ERROR=0
 }
 
-schedule_utilization() {
-    local unit slot period share total=0
-
-    for unit in "${SERVICE_UNITS[@]}"; do
-        slot=$((SERVICE_DEP_START[$unit] + SERVICE_RUN[$unit] + SERVICE_DEP_STOP[$unit]))
-        period=$((SERVICE_RUN[$unit] + SERVICE_MAX_OFF[$unit]))
-        share=$(((slot * OCTOSERAT_UTILIZATION_SCALE + period - 1) / period))
-        total=$((total + share))
+# A common start does not imply a common stop. Intersect start-to-start
+# periods for intervals, and compare normalized local start times for timed
+# entries. A window and a trigger may share a start.
+validate_sync_group() {
+    local group=$1 unit stage warmup minimum=0 maximum=0 earliest latest clock first_clock=''
+    local -A occupied=()
+    GROUP_WARMUP[$group]=0
+    for unit in ${GROUP_MEMBERS[$group]}; do
+        stage=${UNIT_STAGE[$unit]}
+        if [[ -n ${occupied[$stage]+x} ]]; then
+            error "cannot synchronize $unit and ${occupied[$stage]} on the same stage $stage"
+            return 1
+        fi
+        occupied[$stage]=$unit
+        if [[ ${PRIMARY_KIND[$group]} != "${PRIMARY_KIND[$unit]}" ]]; then
+            error "cannot synchronize interval and fixed-time services ($group, $unit)"
+            return 1
+        fi
+        if [[ ${PRIMARY_KIND[$unit]} == interval ]]; then
+            warmup=${SERVICE_DEP_START[$unit]}
+            earliest=$((SERVICE_RUN[$unit] + SERVICE_OFF[$unit]))
+            latest=$((SERVICE_RUN[$unit] + SERVICE_MAX_OFF[$unit]))
+            ((earliest > minimum)) && minimum=$earliest
+            ((maximum == 0 || latest < maximum)) && maximum=$latest
+        else
+            warmup=${TIMED_DEP_START[$unit]}
+            clock=${TIMED_START[$unit]}
+            ((${#clock} == 5)) && clock+=:00
+            clock="${TIMED_SCHEDULE[$unit]}/${TIMED_DAY[$unit]}/$clock"
+            if [[ -n $first_clock && $clock != "$first_clock" ]]; then
+                error "synchronized services $group and $unit need the same schedule, day and start time"
+                return 1
+            fi
+            first_clock=$clock
+        fi
+        if ((warmup > GROUP_WARMUP[$group])); then GROUP_WARMUP[$group]=$warmup; fi
     done
+    if ((minimum > maximum)); then
+        error "no common repeat period for synchronized services: ${GROUP_MEMBERS[$group]}"
+        return 1
+    fi
+    GROUP_PERIOD[$group]=$maximum
+}
 
-    printf '%d\n' "$total"
+# Merge links after reading the entire file, so forward references, chains
+# and reciprocal links all resolve to one group. Disabled services retain
+# their configuration, but never cause an enabled service to wait for them.
+resolve_sync_groups() {
+    local unit peer left right group
+    SYNC_GROUP=()
+    GROUP_MEMBERS=()
+    for unit in "${PRIMARY_UNITS[@]}"; do SYNC_GROUP[$unit]=$unit; done
+    for unit in "${PRIMARY_UNITS[@]}" "${!DISABLED_UNITS[@]}"; do
+        peer=${UNIT_SYNC[$unit]}
+        [[ -n $peer ]] || continue
+        if [[ -z ${UNIT_STAGE[$peer]+x} ]]; then
+            error "$unit references unknown synchronization peer $peer"
+            return 1
+        fi
+        [[ -z ${DISABLED_UNITS[$unit]+x}${DISABLED_UNITS[$peer]+x} ]] || continue
+        left=$unit
+        right=$peer
+        while [[ ${SYNC_GROUP[$left]} != "$left" ]]; do left=${SYNC_GROUP[$left]}; done
+        while [[ ${SYNC_GROUP[$right]} != "$right" ]]; do right=${SYNC_GROUP[$right]}; done
+        if ((PRIMARY_INDEX[$left] < PRIMARY_INDEX[$right])); then
+            SYNC_GROUP[$right]=$left
+        else
+            SYNC_GROUP[$left]=$right
+        fi
+    done
+    # Parents always precede children, so a single pass flattens every chain.
+    for unit in "${PRIMARY_UNITS[@]}"; do
+        group=${SYNC_GROUP[${SYNC_GROUP[$unit]}]}
+        SYNC_GROUP[$unit]=$group
+        GROUP_MEMBERS[$group]+="${GROUP_MEMBERS[$group]:+ }$unit"
+    done
+    for unit in "${PRIMARY_UNITS[@]}"; do
+        [[ ${SYNC_GROUP[$unit]} == "$unit" ]] || continue
+        validate_sync_group "$unit" || return 1
+    done
+}
+
+# Each participating stage reserves the full group warm-up. All members
+# must repeat by the earliest maximum-off deadline in the group.
+validate_stage_capacity() {
+    local unit stage group slot period share
+    STAGE_UTILIZATION=()
+    for unit in "${SERVICE_UNITS[@]}"; do
+        stage=${UNIT_STAGE[$unit]}
+        group=${SYNC_GROUP[$unit]}
+        slot=$((GROUP_WARMUP[$group] + SERVICE_RUN[$unit] + SERVICE_DEP_STOP[$unit]))
+        period=${GROUP_PERIOD[$group]}
+        if ((period <= 0)); then
+            error "invalid interval period for $unit"
+            return 1
+        fi
+        share=$(((slot * OCTOSERAT_UTILIZATION_SCALE + period - 1) / period))
+        STAGE_UTILIZATION[$stage]=$((${STAGE_UTILIZATION[$stage]:-0} + share))
+        if ((STAGE_UTILIZATION[$stage] > OCTOSERAT_UTILIZATION_SCALE)); then
+            error "stage $stage requests more than 100% of the rotation slot including $unit"
+            error "reduce run/dependency times or increase maximum off times"
+            return 1
+        fi
+    done
 }
 
 dependencies_for() {
@@ -518,10 +651,10 @@ dependencies_for() {
 }
 
 validate_configuration() {
-    local unit dependency utilization dependencies
+    local unit dependency dependencies
     declare -A primary_units=()
 
-    ((${#PRIMARY_UNITS[@]} > 0 || ${#DISABLED_UNITS[@]} > 0 || ALLOW_EMPTY)) || {
+    ((${#PRIMARY_UNITS[@]} > 0 || ${#DISABLED_UNITS[@]} > 0 || ${#STAGE_EXPLICIT[@]} > 0 || ALLOW_EMPTY)) || {
         error "configuration contains no OctoSerat service entries"
         return 1
     }
@@ -542,14 +675,9 @@ validate_configuration() {
         done
     done
 
-    # This check applies to interval services only. Fixed-time windows have
-    # explicit priority and intentionally suspend interval max-off guarantees.
-    utilization="$(schedule_utilization)"
-    if ((utilization > OCTOSERAT_UTILIZATION_SCALE)); then
-        error "the interval schedule requests more than 100% of the rotation slot"
-        error "reduce run/dependency times or increase maximum off times"
-        return 1
-    fi
+    resolve_sync_groups || return 1
+    # Fixed-time services suspend the interval deadlines on their own stage.
+    validate_stage_capacity
 }
 
 load_configuration() {
@@ -1152,52 +1280,83 @@ run_timed_lifecycle() {
 }
 
 print_schedule() {
-    local unit deps utilization whole decimals detail
+    local stage unit peer group
 
     printf '%s %s configuration is valid.\n' "$OCTOSERAT_NAME" "$OCTOSERAT_VERSION"
     printf 'Local clock for this invocation: %s\n' "$(date '+%F %T %Z (%:z)')"
-    if ((${#DISABLED_UNITS[@]})); then
-        printf 'Disabled: %s\n' "${!DISABLED_UNITS[@]}"
-    fi
     if ((${#PRIMARY_UNITS[@]} == 0)); then
         printf 'No enabled services. Scheduler idle.\n'
     fi
+    for stage in "${STAGE_IDS[@]}"; do
+        printf '\nStage %s%s\n' "$stage" "${STAGE_NAME[$stage]:+ (${STAGE_NAME[$stage]})}"
+        print_stage_schedule "$stage"
+    done
+    for group in "${PRIMARY_UNITS[@]}"; do
+        if [[ ${GROUP_MEMBERS[$group]:-} == *' '* ]]; then
+            printf 'Synchronized start: %s\n' "${GROUP_MEMBERS[$group]}"
+        fi
+    done
+    for unit in "${PRIMARY_UNITS[@]}" "${!DISABLED_UNITS[@]}"; do
+        peer=${UNIT_SYNC[$unit]}
+        [[ -n $peer ]] || continue
+        if [[ -n ${DISABLED_UNITS[$unit]+x}${DISABLED_UNITS[$peer]+x} ]]; then
+            printf 'Paused synchronization (disabled service): %s and %s\n' "$unit" "$peer"
+        fi
+    done
+}
 
-    if ((${#SERVICE_UNITS[@]} > 0)); then
-        printf '\nInterval services\n'
+print_stage_schedule() {
+    local stage=$1 unit deps utilization whole decimals detail first='' count=0
+    for unit in "${!DISABLED_UNITS[@]}"; do
+        if [[ ${UNIT_STAGE[$unit]} == "$stage" ]]; then printf 'Disabled: %s\n' "$unit"; fi
+    done
+    if [[ -n ${STAGE_UTILIZATION[$stage]+x} ]]; then
+        printf 'Interval services\n'
         printf '%-4s %-34s %8s %8s %8s %s\n' '#' 'Primary unit' 'Run' 'Off' 'Max off' 'Dependencies'
         for unit in "${SERVICE_UNITS[@]}"; do
+            [[ ${UNIT_STAGE[$unit]} == "$stage" ]] || continue
+            if [[ -z $first ]]; then first=$unit; fi
+            ((count += 1))
             deps="${SERVICE_DEPENDENCIES[$unit]:--}"
             printf '%-4s %-34s %8s %8s %8s %s\n' \
-                "$((SERVICE_INDEX[$unit] + 1))" "$unit" \
+                "$count" "$unit" \
                 "${SERVICE_RUN[$unit]}s" "${SERVICE_OFF[$unit]}s" \
                 "${SERVICE_MAX_OFF[$unit]}s" "$deps"
         done
 
-        utilization="$(schedule_utilization)"
+        utilization=${STAGE_UTILIZATION[$stage]}
         whole=$((utilization / 10000))
         decimals=$(((utilization % 10000) / 100))
         printf 'Estimated interval-slot utilization: %d.%02d%%\n' "$whole" "$decimals"
-        printf 'Immediate interval startup service: %s\n' "${SERVICE_UNITS[0]}"
+        printf 'Immediate interval startup service: %s\n' "$first"
     fi
 
-    if ((${#TIMED_UNITS[@]} > 0)); then
-        printf '\nFixed-time services\n'
-        printf '%-4s %-34s %-9s %-12s %-8s %-8s %s\n' '#' 'Primary unit' 'Schedule' 'Day' 'Start' 'End/Mode' 'Dependencies'
-        for unit in "${TIMED_UNITS[@]}"; do
-            case "${TIMED_SCHEDULE[$unit]}" in
-                daily) detail='-' ;;
-                weekly) detail="$(weekday_name "${TIMED_DAY[$unit]}")" ;;
-                monthly) detail="day ${TIMED_DAY[$unit]}" ;;
-            esac
-            deps="${TIMED_DEPENDENCIES[$unit]:--}"
-            printf '%-4s %-34s %-9s %-12s %-8s %-8s %s\n' \
-                "$((TIMED_INDEX[$unit] + 1))" "$unit" "${TIMED_SCHEDULE[$unit]}" \
-                "$detail" "${TIMED_START[$unit]}" "${TIMED_END[$unit]:-trigger}" "$deps"
-        done
-        printf 'Fixed-time windows and triggers take priority over interval rotation.\n'
+    count=0
+    for unit in "${TIMED_UNITS[@]}"; do
+        [[ ${UNIT_STAGE[$unit]} == "$stage" ]] || continue
+        if ((count == 0)); then
+            printf 'Fixed-time services\n'
+            printf '%-4s %-34s %-9s %-12s %-8s %-8s %s\n' '#' 'Primary unit' 'Schedule' 'Day' 'Start' 'End/Mode' 'Dependencies'
+        fi
+        ((count += 1))
+        case "${TIMED_SCHEDULE[$unit]}" in
+            daily) detail='-' ;;
+            weekly) detail="$(weekday_name "${TIMED_DAY[$unit]}")" ;;
+            monthly) detail="day ${TIMED_DAY[$unit]}" ;;
+        esac
+        deps="${TIMED_DEPENDENCIES[$unit]:--}"
+        printf '%-4s %-34s %-9s %-12s %-8s %-8s %s\n' \
+            "$count" "$unit" "${TIMED_SCHEDULE[$unit]}" \
+            "$detail" "${TIMED_START[$unit]}" "${TIMED_END[$unit]:-trigger}" "$deps"
+    done
+    if ((count)); then
+        printf 'Fixed-time windows and triggers take priority over interval rotation on this stage.\n'
+    elif [[ -z $first ]]; then
+        printf 'No enabled services on this stage.\n'
     fi
 }
+
+source "$OCTOSERAT_PREFIX/lib/octoserat/coordinator"
 
 request_shutdown() {
     SHUTDOWN_REQUESTED=1
@@ -1206,6 +1365,7 @@ request_shutdown() {
 cleanup() {
     local status=$?
     trap - EXIT INT TERM
+    stop_stages || true
     stop_current_lifecycle || true
     exit "$status"
 }
@@ -1240,6 +1400,14 @@ run_scheduler() {
     now="$(now_epoch)"
     initialize_schedule "$now"
     normalize_units
+    # Keep the original sequential lifecycle when only one stage is in use.
+    local unit first_stage=${UNIT_STAGE[${PRIMARY_UNITS[0]}]}
+    for unit in "${PRIMARY_UNITS[@]}"; do
+        if [[ ${UNIT_STAGE[$unit]} != "$first_stage" ]]; then
+            run_stages "$cycle_limit"
+            return $?
+        fi
+    done
 
     while ((SHUTDOWN_REQUESTED == 0)); do
         ((cycle_limit == 0 || completed < cycle_limit)) || break
@@ -1312,7 +1480,7 @@ main() {
     local check_only=0 cycle_limit=0
 
     case ${1:-} in
-        add|update|remove|enable|disable|list|show)
+        add|update|remove|enable|disable|list|show|stage)
             exec "$OCTOSERAT_PREFIX/lib/octoserat/configure" "$OCTOSERAT_EXECUTABLE" --command "$@" ;;
     esac
     if [[ ${1:-} == configure ]]; then

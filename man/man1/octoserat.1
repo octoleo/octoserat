@@ -1,6 +1,6 @@
-.TH OCTOSERAT 1 "2026-12-15" "OctoSerat 3.2.0" "User Commands"
+.TH OCTOSERAT 1 "2026-12-28" "OctoSerat 4.0.0" "User Commands"
 .SH NAME
-octoserat \- schedule systemd user services in one exclusive execution slot
+octoserat \- schedule systemd user services on independent stages
 .SH SYNOPSIS
 .B octoserat
 .RB [ \-\-config
@@ -37,14 +37,29 @@ octoserat \- schedule systemd user services in one exclusive execution slot
 .BI "\-\-unit " name.service
 .RB [ \-\-json ]
 .br
+.B octoserat stage list
+.RB [ \-\-json ]
+.br
+.B octoserat stage add
+.RB [ \-\-name
+.IR name ]
+.RB [ \-\-dry\-run ]
+.br
+.B octoserat stage rename
+.BI "\-\-id " ID
+.BI "\-\-name " name
+.RB [ \-\-dry\-run ]
+.br
 .B octoserat
 .RB [ \-h " | " \-\-help " | " \-\-version ]
 .SH DESCRIPTION
 .B octoserat
-schedules primary services in the current user's systemd manager.
-It rotates interval services and gives daily, weekly or monthly triggers
-and windows priority. A trigger starts a job that exits on its own.
-A window reserves the slot until a specified end time.
+schedules services in the current user's systemd manager using Bash 5.1
+or newer. Each stage runs one primary service at a time. Stages run in
+parallel and can synchronize selected starts. Interval services rotate
+on their stage. Daily, weekly or monthly triggers and windows take
+priority on that stage. A trigger starts a job that exits on its own.
+A window reserves the stage until a specified end time.
 Each declaration can specify dependencies to start before its primary and
 stop afterward.
 .PP
@@ -61,15 +76,35 @@ to start and stop declared units.
 Other clients and relationships in the units themselves can also activate
 services independently.
 .SH COMMANDS
-Run direct commands as the scheduler owner. Give the full unit name with
+Run direct commands as the scheduler owner.
+For service commands, give the full unit name with
 .BR \-\-unit .
 Mutations accept
 .B \-\-dry\-run
 to validate and display the proposed schedule without saving or contacting
 systemd. A saved change replaces the validated file atomically, keeps a
 private backup of the old file and restarts an already active scheduler.
-This interrupts the current cycle and can start work immediately for a
+This interrupts all stages and can start work immediately for a
 due trigger or an open window. An inactive scheduler stays inactive.
+.TP
+.B stage list
+Show stage IDs, display names and assigned services, including paused entries.
+With
+.BR \-\-json ,
+return an array of objects with id, name and units fields.
+.TP
+.B stage add
+Create the next stage. Use
+.BI "\-\-name " name
+to give it an optional display name.
+.TP
+.B stage rename
+Change a stage's display name with
+.BI "\-\-id " ID
+and
+.BI "\-\-name " name .
+Use a single hyphen as the name to clear it.
+The ID and service assignments stay the same.
 .TP
 .B add
 Create one primary entry. Specify interval or fixed-time options as
@@ -77,7 +112,13 @@ described under CONFIGURATION. A trigger defaults to daily when added
 without a schedule. Each primary can appear once.
 .TP
 .B update
-Change the supplied fields and retain the rest. Use
+Change the supplied fields and retain the rest. Move any type of entry with
+.BI "\-\-stage " ID .
+Add a synchronized start with
+.BI "\-\-sync\-with " other.service
+or remove the link stored on this entry with
+.BR "\-\-sync\-with \-" .
+Use
 .B \-\-dependencies \-
 to clear helpers and their delays. To convert a window to a trigger, supply
 .BR \-\-trigger .
@@ -94,7 +135,8 @@ Pause or resume an entry in the schedule. The unit's systemd enablement
 is unaffected. Resuming an entry rechecks schedule capacity.
 .TP
 .B remove
-Delete one entry. When all entries are disabled or removed, the running
+Delete one entry. First clear any links pointing to it.
+When all entries are disabled or removed, the running
 scheduler stays idle. With no active entries,
 .B \-\-once
 and
@@ -106,11 +148,16 @@ List all entries in declaration order or show one entry by unit name.
 Add
 .B \-\-json
 for a JSON array or a single object, respectively.
+Each object includes stage, stage_name and sync_with.
+An empty string indicates an unnamed stage or no outgoing link.
 Trigger entries have kind "timed" and a "trigger" field.
 .TP
 .B configure
 Create a schedule interactively, edit the current declarations, or append
-services. Choose option 3 for a trigger.
+services. Choose option 3 for a trigger. At the stage prompt, enter an ID,
+type + to create the next stage or type "rename A" to change A's name.
+Optionally link a service on another stage and review the proposed schedule
+before confirming a save.
 Press Enter to accept displayed defaults. Enter a single hyphen
 at the dependency-list prompt to clear existing dependencies.
 The manager validates changes, saves the previous configuration as a private
@@ -142,12 +189,14 @@ schedule, and exit without asking systemd to start or stop services.
 It does not check whether the units are installed.
 .TP
 .B \-\-once
-Run one primary lifecycle, then exit. With only timed services it can wait
-until the next eligible trigger or window.
+Run one primary or synchronized group, then exit.
+With only timed services it can wait until the next eligible trigger or window.
 .TP
 .BI "\-\-cycles " count
-Run at most the specified positive number of primary lifecycles, then exit.
-A primary that started and was interrupted by a timed takeover counts.
+Start at most the specified positive number of primaries or synchronized
+groups across all stages, then wait for the started work to finish.
+A group counts once, even when its members finish at different times.
+A primary interrupted by a timed takeover counts if it started.
 .TP
 .BR \-h ", " \-\-help
 Display command help. Use
@@ -168,6 +217,46 @@ and records a deliberately cleared schedule with
 A blank configuration is invalid. A primary cannot also be a dependency.
 Use full systemd user service names ending in
 .BR .service .
+.SS Stages
+All service types accept
+.BI "\-\-stage " ID .
+The default is A, including all entries from older schedules.
+Upgrading leaves existing files in place.
+IDs use uppercase letters (A through Z, then AA, AB and so on).
+The first use of an ID registers that stage. Use
+.B octoserat_stage
+to name a stage or declare an empty one.
+.PP
+.EX
+octoserat_stage \-\-id A \-\-name "Displays"
+octoserat_stage \-\-id B \-\-name "Reports"
+octoserat_service \-\-unit display.service \-\-stage A \e
+    \-\-run 1m \-\-off 9m \-\-max\-off 11m
+octoserat_service \-\-unit report.service \-\-stage B \e
+    \-\-run 3m \-\-off 7m \-\-max\-off 9m \e
+    \-\-sync\-with display.service
+.EE
+.SS Synchronized starts
+Use
+.BI "\-\-sync\-with " other.service
+on one end of a link. Connected services form a group with at most one
+primary per stage. Links to disabled entries are inactive until the entry
+is enabled and the schedule validates again.
+.PP
+The scheduler waits for the stages and prepares the dependencies before
+requesting concurrent starts. Systemd determines the exact startup times.
+Each primary stops independently. A busy stage may delay the next group
+start. Other services keep their own schedules.
+.PP
+Interval members need a common start-to-start period.
+For each member the allowed range extends from run plus preferred off to
+run plus maximum off. In the example both ranges are 10 to 12 minutes.
+An interval cannot link to a timed service.
+.PP
+Windows and triggers can link when they share the same recurrence, day
+and start time. All members must still be eligible after warm-up.
+Each window retains its end time and each trigger finishes on exit.
+Finishing one member does not restart the group.
 .SS Interval declarations
 .B octoserat_service
 requires
@@ -189,14 +278,17 @@ octoserat_service \e
     \-\-unit indexer.service \-\-run 2m \-\-off 10m \-\-max-off 15m
 .EE
 .PP
-With no eligible timed service, the first declared interval service starts on
-initial dispatch. Thereafter, eligible services are selected by earliest
+On each stage with no eligible timed service, the first declared interval
+service is selected at startup, subject to synchronized starts.
+Thereafter, eligible services are selected by earliest
 maximum-off deadline, with declaration order breaking ties.
 Eligibility and deadline are measured from the last primary stop.
 Dependency startup time is subtracted from both dispatch times.
-Validation rejects estimated interval utilization above 100 percent.
+Validation rejects estimated interval utilization above 100 percent on any stage.
 It sums (dependency startup + run + dependency shutdown) / (run + maximum off)
-over interval declarations. Triggers and windows suspend interval deadlines.
+over that stage's intervals. For synchronized intervals, use the group's
+longest dependency startup and shortest run plus maximum off.
+Interval deadlines can be delayed by timed jobs and busy linked stages.
 .SS Fixed-time declarations
 .B octoserat_timed_service
 requires
@@ -246,7 +338,7 @@ It never waits for GitHub Actions to finish the remote workflow.
 .PP
 Use a finite service with Restart=no and RemainAfterExit=no.
 OctoSerat imposes no global timeout. An unresponsive service can block
-other jobs. To set a limit in the unit, use RuntimeMaxSec= for Type=exec
+other jobs on its stage. To set a limit in the unit, use RuntimeMaxSec= for Type=exec
 or TimeoutStartSec= for Type=oneshot.
 .PP
 The primary can start from the scheduled time until just before 60 seconds
@@ -267,8 +359,12 @@ octoserat_timed_service \e
 A window reserves the slot from the start of dependency warm-up through
 the shutdown sequence, even if the primary exits early.
 .SS Priority
-Interval work yields at the takeover boundary, skipping its normal dependency
-shutdown delay. The first eligible trigger or window in declaration order
+Interval work on the same stage yields at the takeover boundary, skipping
+its normal dependency shutdown delay. A takeover during group warm-up
+cancels the pending start for the whole interval group.
+Other running stages continue,
+including primaries that started together with the interrupted service.
+The first eligible trigger or window in declaration order
 takes the free slot. A service whose window remains open after the current
 one finishes may run for the remainder. A waiting trigger can expire while
 the slot is busy.
@@ -284,6 +380,8 @@ sets the warm-up before starting the primary.
 .B \-\-dependency-shutdown
 sets the delay after stopping the primary.
 Both default to zero. Nonzero delays require a dependency list.
+When stages share a dependency, it stays active until the last user releases
+it after any applicable shutdown delay.
 A timed service entering an already-started window can start its primary only
 if time remains after the required warm-up.
 .SH SERVICE MANAGEMENT
@@ -292,7 +390,7 @@ dependencies to establish its starting state. Use a configuration containing
 only units that the scheduler should control.
 A per-user lock prevents a second scheduler using the same lock from
 running concurrently. SIGINT or SIGTERM requests a shutdown and cleanup
-of the current lifecycle.
+of all active stages.
 .PP
 Run these commands in the service owner's login session.
 .PP
@@ -307,10 +405,19 @@ journalctl \-\-user \-fu octoserat.service
 .PP
 After editing the file by hand or upgrading the package, use
 .B systemctl \-\-user try-restart octoserat.service
-to apply changes to a running instance. This interrupts its current cycle.
+to apply changes to a running instance. This interrupts all stages.
 To stop now and disable automatic startup, use
 .BR "systemctl \-\-user disable \-\-now octoserat.service" .
 .SH EXAMPLES
+Create the next stage, inspect its ID and preview moving an existing service
+if the new ID is B.
+.PP
+.EX
+octoserat stage add \-\-name "Reports"
+octoserat stage list
+octoserat update \-\-unit report.service \-\-stage B \-\-dry\-run
+.EE
+.PP
 Preview a daily trigger for a saved Octork test task.
 .PP
 .EX
@@ -411,7 +518,7 @@ takes precedence. The configuration manager writes to its usual private path.
 Override the runtime directory or lock file for a foreground scheduler.
 The runtime directory holds the trigger records.
 Changing the directory alone does not change the default lock path.
-Schedulers that must share a slot must use the same lock.
+Keep one scheduler and one lock per account for all stages.
 .SH EXIT STATUS
 Zero indicates successful completion. A nonzero status indicates an error,
 such as an invalid schedule, unavailable user manager during a service

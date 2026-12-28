@@ -71,7 +71,7 @@ test_interactive_install_without_dependencies() {
     home_dir="$(mktemp -d)"
     trap 'rm -rf "$home_dir"' RETURN
 
-    run_manager "$home_dir" $'1\nalpha.service\n1m\n10m\n11m\n\nn\n' >/dev/null
+    run_manager "$home_dir" $'1\nalpha.service\n\n1m\n10m\n11m\n\nn\ny\n' >/dev/null
 
     config="${home_dir}/.config/octoserat/octoserat.conf"
     assert_file_exists "$config"
@@ -90,7 +90,7 @@ test_interactive_install_with_dependencies() {
     home_dir="$(mktemp -d)"
     trap 'rm -rf "$home_dir"' RETURN
 
-    run_manager "$home_dir" $'1\nalpha.service\n1m\n10m\n11m\none.service, two.service\n5s\n1s\nn\n' >/dev/null
+    run_manager "$home_dir" $'1\nalpha.service\n\n1m\n10m\n11m\none.service, two.service\n5s\n1s\nn\ny\n' >/dev/null
 
     config="${home_dir}/.config/octoserat/octoserat.conf"
     content="$(cat "$config")"
@@ -105,7 +105,7 @@ test_interactive_loop_adds_multiple_services() {
     home_dir="$(mktemp -d)"
     trap 'rm -rf "$home_dir"' RETURN
 
-    run_manager "$home_dir" $'1\nfirst.service\n1m\n10m\n11m\n\ny\n1\nsecond.service\n5m\n5m\n6m\n\nn\n' >/dev/null
+    run_manager "$home_dir" $'1\nfirst.service\n\n1m\n10m\n11m\n\ny\n1\nsecond.service\n\n5m\n5m\n6m\n\nn\ny\n' >/dev/null
 
     config="${home_dir}/.config/octoserat/octoserat.conf"
     content="$(cat "$config")"
@@ -119,7 +119,7 @@ test_interactive_daily_fixed_service() {
     home_dir="$(mktemp -d)"
     trap 'rm -rf "$home_dir"' RETURN
 
-    run_manager "$home_dir" $'2\ndaily.service\n1\n08:00\n09:00\n\nn\n' >/dev/null
+    run_manager "$home_dir" $'2\ndaily.service\n\n1\n08:00\n09:00\n\nn\ny\n' >/dev/null
     config="${home_dir}/.config/octoserat/octoserat.conf"
     content="$(cat "$config")"
     assert_contains "$content" 'octoserat_timed_service'
@@ -134,7 +134,7 @@ test_interactive_weekly_fixed_service() {
     home_dir="$(mktemp -d)"
     trap 'rm -rf "$home_dir"' RETURN
 
-    run_manager "$home_dir" $'2\nweekly.service\n2\nFriday\n22:00\n02:00\nhelper.service\n5s\n1s\nn\n' >/dev/null
+    run_manager "$home_dir" $'2\nweekly.service\n\n2\nFriday\n22:00\n02:00\nhelper.service\n5s\n1s\nn\ny\n' >/dev/null
     config="${home_dir}/.config/octoserat/octoserat.conf"
     content="$(cat "$config")"
     assert_contains "$content" '--schedule weekly'
@@ -147,7 +147,7 @@ test_interactive_monthly_fixed_service() {
     home_dir="$(mktemp -d)"
     trap 'rm -rf "$home_dir"' RETURN
 
-    run_manager "$home_dir" $'2\nmonthly.service\n3\n31\n01:00\n03:00\n\nn\n' >/dev/null
+    run_manager "$home_dir" $'2\nmonthly.service\n\n3\n31\n01:00\n03:00\n\nn\ny\n' >/dev/null
     config="${home_dir}/.config/octoserat/octoserat.conf"
     content="$(cat "$config")"
     assert_contains "$content" '--schedule monthly'
@@ -160,7 +160,7 @@ test_interactive_trigger() {
     trap 'rm -rf "$home_dir"' RETURN
 
     # A trigger asks for one local time, even after a window in the same wizard.
-    run_manager "$home_dir" $'2\nwindow.service\n1\n10:00\n11:00\n\ny\n3\njob.service\n2\nFriday\n03:15:30\nhelper.service\n1s\n2s\nn\n' >/dev/null
+    run_manager "$home_dir" $'2\nwindow.service\n\n1\n10:00\n11:00\n\ny\n3\njob.service\n\n2\nFriday\n03:15:30\nhelper.service\n1s\n2s\nn\ny\n' >/dev/null
     config="${home_dir}/.config/octoserat/octoserat.conf"
     content="$(<"$config")"
     assert_contains "$content" '--trigger 03:15:30'
@@ -179,11 +179,11 @@ test_edit_disabled_trigger() {
     run_manager "$home_dir" '' --config "$home_dir/input.conf" >/dev/null
     config="${home_dir}/.config/octoserat/octoserat.conf"
     # Cancel after choosing a new time, before the dependencies prompt.
-    if run_manager "$home_dir" $'y\n\n\n\n\n04:30\n' >/dev/null 2>&1; then
+    if run_manager "$home_dir" $'y\n\n\n\n\n\n04:30\n' >/dev/null 2>&1; then
         fail "accepted incomplete trigger wizard input"
     fi
     cmp "$config" "$home_dir/input.conf"
-    run_manager "$home_dir" $'y\n\n\n\n\n\n\nn\n' >/dev/null
+    run_manager "$home_dir" $'y\n\n\n\n\n\n\n\nn\ny\n' >/dev/null
     content="$(<"$config")"
     assert_contains "$content" 'octoserat_disabled octoserat_timed_service'
     assert_contains "$content" '--schedule monthly'
@@ -192,12 +192,12 @@ test_edit_disabled_trigger() {
     assert_not_contains "$content" '--start'
     assert_not_contains "$content" '--end'
     # The same time with seconds must prompt again for the end.
-    run_manager "$home_dir" $'y\n2\n\n\n\n\n02:00:00\n03:00\n\nn\n' >/dev/null
+    run_manager "$home_dir" $'y\n2\n\n\n\n\n\n02:00:00\n03:00\n\nn\ny\n' >/dev/null
     content="$(<"$config")"
     assert_contains "$content" '--start 02:00'
     assert_contains "$content" '--end 03:00'
     assert_not_contains "$content" '--trigger'
-    run_manager "$home_dir" $'y\n3\n\n\n\n04:30\n\nn\n' >/dev/null
+    run_manager "$home_dir" $'y\n3\n\n\n\n\n04:30\n\nn\ny\n' >/dev/null
     content="$(<"$config")"
     assert_contains "$content" '--trigger 04:30'
     assert_not_contains "$content" '--end'
@@ -211,7 +211,7 @@ test_existing_config_can_append_service() {
     write_valid_config "$supplied"
     run_manager "$home_dir" '' --config "$supplied" >/dev/null
 
-    run_manager "$home_dir" $'n\ny\n2\nadded.service\n1\n12:00\n13:00\n\nn\n' >/dev/null
+    run_manager "$home_dir" $'n\ny\n2\nadded.service\n\n1\n12:00\n13:00\n\nn\ny\n' >/dev/null
     installed="${home_dir}/.config/octoserat/octoserat.conf"
     content="$(cat "$installed")"
     assert_contains "$content" 'supplied.service'
@@ -245,7 +245,7 @@ test_existing_interval_values_are_edit_defaults() {
 
     # Change existing services: yes. Every blank field keeps its displayed
     # default. Add more services: no.
-    run_manager "$home_dir" $'y\n\n\n\n\n\n\nn\n' >/dev/null
+    run_manager "$home_dir" $'y\n\n\n\n\n\n\n\nn\ny\n' >/dev/null
 
     installed="${home_dir}/.config/octoserat/octoserat.conf"
     content="$(cat "$installed")"
@@ -268,7 +268,7 @@ test_existing_timed_values_are_edit_defaults() {
 
     # Keep type, unit, recurrence, day, times, dependencies, and dependency
     # delays by accepting every displayed default; then decline adding more.
-    run_manager "$home_dir" $'y\n\n\n\n\n\n\n\n\n\nn\n' >/dev/null
+    run_manager "$home_dir" $'y\n\n\n\n\n\n\n\n\n\n\nn\ny\n' >/dev/null
 
     installed="${home_dir}/.config/octoserat/octoserat.conf"
     content="$(cat "$installed")"
@@ -290,7 +290,7 @@ test_existing_service_can_be_changed_then_more_added() {
     write_valid_config "$supplied"
     run_manager "$home_dir" '' --config "$supplied" >/dev/null
 
-    run_manager "$home_dir" $'y\n\n\n2m\n8m\n9m\n\ny\n2\nadded.service\n1\n12:00\n13:00\n\nn\n' >/dev/null
+    run_manager "$home_dir" $'y\n\n\n\n2m\n8m\n9m\n\ny\n2\nadded.service\n\n1\n12:00\n13:00\n\nn\ny\n' >/dev/null
 
     installed="${home_dir}/.config/octoserat/octoserat.conf"
     content="$(cat "$installed")"
@@ -326,7 +326,7 @@ test_manager_never_starts_or_enables_octoserat() {
     home_dir="$(mktemp -d)"
     trap 'rm -rf "$home_dir"' RETURN
 
-    run_manager "$home_dir" $'1\nalpha.service\n1m\n10m\n11m\n\nn\n' >/dev/null
+    run_manager "$home_dir" $'1\nalpha.service\n\n1m\n10m\n11m\n\nn\ny\n' >/dev/null
     calls="$(cat "${home_dir}/systemctl.log")"
     assert_contains "$calls" '--user is-active --quiet octoserat.service'
     assert_not_contains "$calls" '--user daemon-reload'
@@ -372,7 +372,7 @@ test_reconfigure_creates_backup() {
     write_valid_config "$supplied"
 
     run_manager "$home_dir" '' --config "$supplied" >/dev/null
-    run_manager "$home_dir" $'\n\nnew.service\n2m\n8m\n9m\n\nn\n' --reconfigure >/dev/null
+    run_manager "$home_dir" $'\n\nnew.service\n\n2m\n8m\n9m\n\nn\ny\n' --reconfigure >/dev/null
 
     backup_count="$(find "${home_dir}/.config/octoserat" -maxdepth 1 -name 'octoserat.conf.*.bak' | wc -l)"
     assert_eq 1 "$backup_count"
@@ -482,6 +482,75 @@ test_manager_help_and_version() {
     assert_eq "OctoSerat $(cat "$ROOT_DIR/VERSION")" "$version"
 }
 
+test_interactive_stage_preview() {
+    local home_dir config input output
+    home_dir=$(mktemp -d)
+    trap 'rm -rf "$home_dir"' RETURN
+    config="$home_dir/.config/octoserat/octoserat.conf"
+    input=$'1\nleft.service\nrename A\nDashboards\n\n1m\n9m\n11m\n\ny\n'
+    input+=$'1\nright.service\n+\nWeather station\n3m\n7m\n9m\nleft.service\n\nn\n'
+    output=$(run_manager "$home_dir" "$input"$'n\n')
+    assert_contains "$output" 'Schedule preview'
+    assert_contains "$output" 'Stage A (Dashboards)'
+    assert_contains "$output" 'Stage B (Weather station)'
+    assert_contains "$output" 'sync-with=left.service'
+    [[ ! -e $config ]] || fail 'cancelled wizard wrote the proposed stages'
+    assert_eq '' "$(<"$home_dir/systemctl.log")"
+
+    run_manager "$home_dir" "$input"$'y\n'
+    assert_contains "$(<"$config")" '--sync-with left.service'
+    assert_contains "$(<"$config")" '--stage B'
+    printf '\n# Preserve this custom footer.\n' >> "$config"
+    cp "$config" "$home_dir/original"
+    # Rename a unit and its stage, then keep the other service's answers.
+    input=$(printf '%s\n' y '' new.service 'rename A' Screens '' '' '' '' '' '' \
+        '' '' '' '' '' '' '' '' n)
+    run_manager "$home_dir" "$input"$'\nn\n'
+    cmp "$home_dir/original" "$config"
+    assert_eq '' "$(<"$home_dir/systemctl.log")"
+    run_manager "$home_dir" "$input"$'\ny\n'
+    assert_contains "$(<"$config")" '--sync-with new.service'
+    assert_contains "$(<"$config")" 'octoserat_stage --id A --name Screens'
+    assert_contains "$(<"$config")" '# Preserve this custom footer.'
+    assert_eq 2 "$(grep -c '^octoserat_stage' "$config")"
+}
+
+test_repair_incompatible_link() {
+    local home_dir output config input
+    home_dir=$(mktemp -d)
+    trap 'rm -rf "$home_dir"' RETURN
+    input=$'1\nfirst.service\n\n1m\n9m\n\n\ny\n'
+    input+=$'1\nsecond.service\n+\nLinked\n3m\n9m\n\nfirst.service\n\nn\ny\n'
+    # Keep the first service. Correct the second interval to the same period.
+    input+=$(printf '%s\n' '' '' '' '' '' '' '' '' \
+        '' '' '' '' 7m 7m '' '' y)
+    output=$(run_manager "$home_dir" "$input"$'\n' 2>&1)
+    assert_contains "$output" 'timing change required'
+    config="$home_dir/.config/octoserat/octoserat.conf"
+    assert_contains "$(<"$config")" '--sync-with first.service'
+    assert_contains "$(<"$config")" '--off 7m'
+    assert_eq 1 "$(grep -c '^octoserat_stage' "$config")"
+    assert_eq 0 "$(find "$home_dir" -name '*.bak' | wc -l)"
+}
+
+test_primary_prompt_separator() {
+    local home_dir output
+    home_dir=$(mktemp -d)
+    trap 'rm -rf "$home_dir"' RETURN
+    # read -p writes its prompt only to a terminal. Cancel at the preview.
+    output=$(printf '1\njob.service\n\n1m\n9m\n\n\nn\nn\n' |
+        HOME="$home_dir" CLI="$ROOT_DIR/src/octoserat" \
+        timeout 8 script -qec 'exec "$CLI" configure' /dev/null)
+    assert_contains "$output" 'Primary user service: '
+    assert_contains "$output" 'Preferred off time: '
+    assert_not_contains "$output" '?: '
+    assert_contains "$output" 'Save this schedule?'
+    [[ ! -e $home_dir/.config/octoserat/octoserat.conf ]] || fail 'cancelled save'
+}
+
+run_test "wizard previews, cancels and retains stage names, links and custom content" test_interactive_stage_preview
+run_test "primary service prompt separates pasted input" test_primary_prompt_separator
+run_test "wizard repairs incompatible links without losing other answers" test_repair_incompatible_link
 run_test "interactive install without dependencies" test_interactive_install_without_dependencies
 run_test "interactive install with dependencies" test_interactive_install_with_dependencies
 run_test "interactive loop adds services" test_interactive_loop_adds_multiple_services

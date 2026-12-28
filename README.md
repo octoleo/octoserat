@@ -1,10 +1,13 @@
 # OctoSerat
 
-OctoSerat is a Bash scheduler for **systemd user services**. It gives the
-configured primary services one execution slot. Interval services rotate in
-that slot. Daily, weekly and monthly schedules take priority. Use a
-**trigger** for a job that exits on its own or a **window** to reserve the
-slot from a start time to an end time.
+OctoSerat is a Bash scheduler for **systemd user services**. Each **stage**
+runs one primary service at a time. Interval services rotate on that stage.
+A **window** reserves the stage until its end time. A **trigger** runs a
+job that exits on its own. Both take priority over intervals on their stage.
+
+Different stages can work in parallel. [Link selected services](#synchronize-selected-starts)
+when they need to start together. In 4.0.0, every existing schedule continues
+on **Stage A** without any changes to the file.
 
 ## Install on Ubuntu
 
@@ -65,9 +68,10 @@ systemctl --user enable --now octoserat.service
 systemctl --user status octoserat.service
 ```
 
-The wizard offers intervals, fixed windows and triggers. Choose **3** for
-a trigger, then enter the unit, recurrence, time and any dependencies.
-The wizard saves the validated schedule in
+The wizard offers intervals, fixed windows and triggers. To add a trigger,
+choose **3**, enter the unit and press Enter to accept Stage A. Set the
+recurrence, time and any dependencies. Review the proposed schedule and
+confirm the save. The wizard stores the validated schedule in
 `~/.config/octoserat/octoserat.conf`. Enable only the scheduler. Leave the
 managed primary units disabled and remove competing timers or other triggers
 if OctoSerat should have exclusive control.
@@ -76,6 +80,7 @@ if OctoSerat should have exclusive control.
 | --- | --- |
 | Follow scheduler activity | `journalctl --user -fu octoserat.service` |
 | Edit or add declarations | `octoserat configure` |
+| See stages and assigned services | `octoserat stage list` |
 | Validate the current configuration | `octoserat --check` |
 | Apply a manual file edit to a running scheduler | `systemctl --user try-restart octoserat.service` |
 | Stop scheduling now | `systemctl --user stop octoserat.service` |
@@ -88,9 +93,8 @@ administrator authorization.
 
 ## Manage one service from the command line
 
-Run these commands as the service owner. For example, with OctoSerat 3.2.0
-you can preview a daily 03:00 trigger for an existing Octork dry-run task
-named `sample`.
+Run these commands as the service owner. You can preview a daily 03:00
+trigger for an existing Octork dry-run task named `sample`.
 
 ```bash
 octoserat add --unit octork-dry@sample.service --trigger 03:00 --dry-run
@@ -128,13 +132,117 @@ instances for different schedules. To remove helpers and their delays, pass
 `--dependencies -` to `update`. Interval and fixed-time options cannot be mixed.
 Use the wizard to switch between interval and fixed-time scheduling.
 
-**Saving a change restarts an active scheduler.** This interrupts its
-current cycle and may immediately start a due trigger or open window. An inactive
+**Saving a change restarts an active scheduler.** This interrupts all stages
+and may immediately start a due trigger or open window. An inactive
 scheduler stays inactive. OctoSerat validates the whole schedule, makes a
 private backup of the previous file and replaces it atomically. Unchanged
 entries need no backup or restart. For custom Bash files, direct edits
 target a single literal declaration and preserve the surrounding lines.
 Edit dynamic declarations in the source file if the command refuses them.
+
+## Organize services into stages
+
+Put services that must never run together on the same stage. For example,
+two dashboards sharing a screen can rotate on Stage A. A report on Stage B
+can run while either dashboard is visible. A scheduled report interrupts
+only the rotation on B.
+
+Stages use permanent uppercase IDs (`A`, `B`, … `Z`, `AA`, `AB`, …).
+Names are optional display labels. Renaming a stage leaves its ID, service
+assignments and links intact. In the wizard, press Enter to keep the suggested
+stage, enter another ID to move a service, type `+` to create the next stage,
+or type `rename A` to change A's name.
+
+Suppose `report.service` is already on Stage A and you want to move it
+to a new stage. The next ID is B if A is your only stage. Check
+`octoserat stage list` for the assigned ID before applying the move.
+
+```bash
+octoserat stage rename --id A --name "Dashboards"
+octoserat stage add --name "Reports"
+octoserat stage list
+octoserat update --unit report.service --stage B --dry-run
+octoserat update --unit report.service --stage B
+octoserat --check
+```
+
+Use `--stage` with any interval, window or trigger. An omitted stage defaults
+to A on creation. On update, omitted fields retain their current values.
+Moves preserve the schedule and must pass capacity and link checks.
+Use `octoserat stage rename --id B --name -` to clear the display name.
+
+`octoserat stage list --json` returns an array of stages with `id`, `name`
+and `units`, including disabled entries. Service `list` and `show` JSON
+include `stage`, `stage_name` and `sync_with`. An empty name or outgoing
+link is represented by an empty string.
+
+### Synchronize selected starts
+
+To start two services together, give **one** of them a `--sync-with` link to
+the other primary unit. Here is a complete example for the schedule file.
+
+```bash
+octoserat_stage --id A --name "Dashboards"
+octoserat_stage --id B --name "Reports"
+
+octoserat_service --unit display.service --stage A --run 1m --off 9m --max-off 11m
+octoserat_service --unit report.service --stage B --run 3m --off 7m --max-off 9m \
+    --sync-with display.service
+octoserat_timed_service --unit summary.service --stage B --schedule daily --trigger 03:00
+```
+
+Both interval services can repeat every 10 to 12 minutes. OctoSerat waits
+for both stages, prepares dependencies and issues concurrent start requests.
+Systemd and the units determine the exact startup times. The display stops
+after one minute and the report after three. At 03:00 the independent
+trigger can interrupt the report without stopping the display. If a stage
+is busy, the next linked start may have to wait.
+
+Start requests go to systemd together. Systemd can still accept one and
+reject another. If a service operation fails, OctoSerat stops managed
+primaries across the scheduler before releasing their helpers and exits
+with an error. The packaged scheduler restarts after five seconds. A
+trigger already recorded for this occurrence stays claimed.
+
+- **Intervals** need a common repeat period. Each permits a range from
+  `run + off` to `run + max-off`. The ranges must overlap for the entire
+  group. For a fixed period, subtract each run duration from that period to
+  find its off time.
+- **Windows and triggers** can share a start when they have the same
+  recurrence, day and start time. Each window keeps its own end time and
+  each trigger finishes when its job exits. All members must still be
+  eligible after warm-up. If any window has closed or a trigger is at least
+  60 seconds late, the group skips that occurrence. An interval cannot be
+  linked to a window or trigger.
+- **Groups** can span more than two stages. A link from C's service to B's
+  service joins the same group if B is linked to A. A group may contain only
+  one primary per stage. Unlinked services keep their own schedules.
+
+As a separate example, these two entries start together every Friday at
+18:00. The export job releases B when it finishes. The dashboard on A keeps
+its window until 18:30.
+
+```bash
+octoserat_timed_service --unit dashboard.service --stage A \
+    --schedule weekly --day Friday --start 18:00 --end 18:30
+octoserat_timed_service --unit export.service --stage B \
+    --schedule weekly --day Friday --trigger 18:00 --sync-with dashboard.service
+```
+
+In the wizard, enter the other unit at the **Start with another service**
+prompt. Press Enter to keep the default or type `-` to clear the link.
+For existing interval entries, preview adding or clearing a link on the
+command line. Remove `--dry-run` to apply the chosen change.
+
+```bash
+octoserat update --unit report.service --sync-with display.service --dry-run
+octoserat update --unit report.service --sync-with - --dry-run
+```
+
+Clearing a link affects only the entry that stores it. Before removing a
+service, clear any links pointing to it. Links to a disabled service are dormant.
+Its enabled peers can run independently, and enabling it restores the links
+after validation.
 
 ## Upgrade or uninstall with APT
 
@@ -143,9 +251,12 @@ sudo apt update
 sudo apt install --only-upgrade octoserat
 ```
 
-Upgrades preserve user schedules and backups. To run the newly installed
-version immediately, choose a suitable point to interrupt that user's current
-cycle and run `systemctl --user try-restart octoserat.service` in that account.
+Upgrades preserve user schedules, backups and the running scheduler. The
+4.0.0 scheduler assigns every entry without `--stage` to A when reading the
+file, including paused services, fixed windows and triggers. No migration
+command is needed. Run `octoserat --check` to verify the assignments. To
+start using the new version, choose a suitable break and run
+`systemctl --user try-restart octoserat.service` in that account.
 
 For a permanent uninstall, each account that enabled the scheduler should
 first run the first command below in its own login session. An administrator
@@ -168,8 +279,8 @@ Keep the APT source and its signing key if you use other OctoLeo packages.
 
 Ship a normal systemd user unit with your project and document its schedule
 declaration. Users can add it to their existing OctoSerat schedule. Keep a
-single scheduler per account so that all configured primaries share the same
-slot. Do not independently enable project units that OctoSerat will schedule.
+single scheduler per account to coordinate its stages and shared dependencies.
+Leave project units disabled when OctoSerat schedules them.
 
 The [worked example](examples/project) includes a user unit running
 `/usr/bin/sleep infinity` and an interval declaration that stops it after
@@ -194,13 +305,14 @@ example. The scheduler lock prevents starting a second rotation.
 
 Within the configuration owned by OctoSerat:
 
-- Only one configured primary service is started at a time.
+- At most one primary service runs on each stage at a time.
 - Every service operation uses `systemctl --user`.
 - Only units declared as primaries or dependencies may be controlled.
 - Managed units are started and stopped, never enabled or disabled.
 - One interval service, one fixed-time service, or any mixture is valid.
-- Triggers and windows take priority over interval rotation.
-- Dependencies start in declaration order and stop in reverse order.
+- Triggers and windows take priority over interval rotation on their own stage.
+- Dependencies start in declaration order and stop in reverse order. Shared
+  helpers stay active through the last user's shutdown delay.
 - The scheduler uses one process lock, preventing duplicate OctoSerat daemons.
 
 The managed services should remain disabled and normally stopped. OctoSerat
@@ -223,17 +335,19 @@ starting or stopping additional services.
 | Per-user scheduler lock | `~/.local/state/octoserat/daemon.lock` |
 | Last trigger attempt per unit | `~/.local/state/octoserat/triggers/` |
 
-The scheduler requires Bash 5 or newer, a systemd user manager, `flock` and
+The scheduler requires Bash 5.1 or newer, a systemd user manager, `flock` and
 GNU core utilities. APT resolves the package dependencies.
 
 ## Configuration format
 
 OctoSerat sources the configuration as Bash code under the scheduling user's
 identity. Import only trusted files. The wizard installs a private copy with
-mode `0600`. A configuration can mix any number of `octoserat_service` and
-`octoserat_timed_service` declarations. The manager wraps paused entries in
-`octoserat_disabled` and records an intentionally cleared schedule with
-`octoserat_empty`. A blank file is invalid.
+mode `0600`. A configuration can mix `octoserat_service` and
+`octoserat_timed_service` declarations. Use `octoserat_stage --id B` to
+declare an empty stage and add `--name "Reports"` to label it. Assigning
+`--stage B` to a service also creates B if needed. The manager wraps paused
+entries in `octoserat_disabled` and records an intentionally cleared
+schedule with `octoserat_empty`. A blank file is invalid.
 
 `octoserat disable` and `octoserat enable` affect only the schedule. They
 leave systemd's enablement settings alone. If all entries are disabled or
@@ -296,16 +410,18 @@ The lifecycle is:
 8. Stop `helper-two.service`.
 9. Stop `helper-one.service`.
 
-If a fixed-time service must take over, the active interval primary and its
-dependencies are stopped immediately at the takeover boundary. The normal
-interval dependency-shutdown delay is skipped so the fixed schedule is not
-held back.
+If a fixed-time service takes over this stage, the interval primary stops
+and releases its dependencies immediately. OctoSerat skips the normal
+interval dependency-shutdown delay. A dependency still in use on another
+stage stays active.
 
 ### Interval options
 
 | Option | Required | Meaning |
 |---|---:|---|
 | `--unit` | Yes | Primary systemd user service |
+| `--stage` | No | Stage ID, defaults to `A` |
+| `--sync-with` | No | Interval primary on another stage to start with |
 | `--run` | Yes | Primary active duration |
 | `--off` | Yes | Preferred time between primary stop and next dispatch |
 | `--max-off` | No | Maximum-off dispatch deadline; defaults to `--off` |
@@ -315,8 +431,8 @@ held back.
 
 ## Fixed-time services
 
-Fixed-time services take exclusive priority over interval services. They use
-the scheduler process's local clock and can repeat daily, weekly, or monthly.
+Fixed-time services take priority over interval services on the same stage.
+They use the scheduler's local clock and can repeat daily, weekly, or monthly.
 The system timezone applies unless the process has a `TZ` override.
 `octoserat --check` shows the local time, zone and UTC offset of the current
 invocation. The background scheduler may have a different environment.
@@ -354,7 +470,7 @@ for the remote GitHub workflow. A window reserves the entire period even
 if the service exits early.
 
 Use a finite service with `Restart=no` and `RemainAfterExit=no`. A stuck
-job can hold the slot indefinitely. OctoSerat imposes no global time limit.
+job can hold its stage indefinitely. OctoSerat imposes no global time limit.
 For a per-unit limit, set `RuntimeMaxSec=` for `Type=exec` or
 `TimeoutStartSec=` for `Type=oneshot` in the unit's `[Service]` section.
 
@@ -457,6 +573,8 @@ the window, after which the primary starts for the remainder of the window.
 | Option | Required | Meaning |
 |---|---:|---|
 | `--unit` | Yes | Primary systemd user service |
+| `--stage` | No | Stage ID, defaults to `A` |
+| `--sync-with` | No | Window or trigger on another stage with the same recurrence and start |
 | `--schedule` | Yes | `daily`, `weekly`, or `monthly` |
 | `--day` | Weekly/monthly | Weekday or day of month |
 | `--trigger` | Trigger only | Local time to start a finite service |
@@ -473,54 +591,66 @@ to inspect saved triggers. Each trigger has `"kind": "timed"` and a
 
 ## Priority and overlap behavior
 
-Triggers and fixed windows take priority over intervals.
-
-When a fixed-time dependency-dispatch boundary is reached:
+When a trigger or window needs to begin dependency warm-up, the following
+steps apply to its stage.
 
 1. The current interval primary is stopped.
-2. Its dependencies are stopped immediately in reverse order.
+2. Its dependencies are released immediately in reverse order.
 3. The fixed service dependency lifecycle begins.
-4. No interval service starts until the fixed lifecycle has completed.
+4. Interval rotation on this stage resumes after the fixed lifecycle completes.
+
+If a takeover interrupts a linked group during warm-up, the group waits
+for another opportunity to start together. Once the primaries have started,
+only the one on the affected stage yields. The others keep running.
 
 A long window or trigger job may cause interval services to exceed their
 configured `--max-off` value. The scheduler logs overdue interval deadlines
 when normal rotation resumes.
 
-When the slot becomes available, the first eligible timed service in
-declaration order takes it. Another window that is still open can run for
+When a stage becomes available, the first eligible timed service in
+declaration order takes it. A linked group uses the position of its first
+member and requires all of its stages. Another open window can run for
 the remaining time. A waiting trigger can expire while the slot is busy.
 Allow for each job's runtime and dependency delays when spacing out jobs.
 
 ## Interval selection
 
-For every interval service, OctoSerat calculates:
+For each independent interval service, OctoSerat calculates the following
+times on its stage.
 
 ```text
 eligible dispatch = last stop + preferred off - dependency startup
 dispatch deadline = last stop + maximum off - dependency startup
 ```
 
-OctoSerat then:
+OctoSerat follows the same steps on each stage.
 
-1. Considers interval services whose eligible dispatch time has passed.
-2. Selects the earliest dispatch deadline.
-3. Resolves equal deadlines by top-to-bottom interval config order.
-4. Sleeps until the earliest interval eligibility or fixed-time takeover,
-   whichever occurs first.
+1. Consider interval services whose eligible dispatch time has passed.
+2. Select the earliest dispatch deadline.
+3. Resolve equal deadlines by top-to-bottom interval config order.
+4. Wait for the next eligible service or fixed-time takeover if nothing
+   can start yet.
+
+For a linked group, the latest preferred start among its members determines
+eligibility and the earliest maximum-off deadline sets priority. OctoSerat
+subtracts the longest warm-up from both times. If a winning group is waiting
+for another interval to finish, it can hold a participating stage idle so
+the linked services get a chance to start together.
 
 All duration calculations use Bash integer arithmetic.
 
 ### Startup behavior
 
-Whenever OctoSerat starts, it:
+OctoSerat starts with these steps.
 
-1. Loads and validates the configuration.
-2. Stops only enabled schedule entries and their dependencies to establish a clean
-   starting state.
-3. Checks for eligible triggers and windows, including dependency warm-up.
-4. Starts the first eligible timed service's lifecycle.
-5. Otherwise starts the first interval declaration immediately.
-6. Uses normal deadline selection after the first interval lifecycle.
+1. Load and validate the configuration.
+2. Stop only enabled schedule entries and their dependencies to establish
+   a clean starting state.
+3. Check each stage for eligible triggers and windows, including dependency warm-up.
+4. Start the first eligible timed service on each stage that has one.
+5. Otherwise select that stage's first interval service immediately.
+   A linked start requires all participating stages to be ready.
+6. Use normal deadline selection after the first interval lifecycle on that stage.
 
 With only fixed-time declarations and no eligible service, OctoSerat
 sleeps until the next fixed-time dependency-dispatch boundary.
@@ -551,16 +681,21 @@ Combined values such as `1m30s` are intentionally not supported. Use `90s`.
 
 ## Interval capacity validation
 
-OctoSerat estimates interval-slot utilization using:
+OctoSerat calculates interval capacity separately for each stage. Each
+unlinked interval contributes `slot / period` using these durations.
 
 ```text
 slot   = dependency startup + run + dependency shutdown
 period = run + maximum off
 ```
 
-A clearly overloaded interval configuration above 100% is rejected. Fixed-time
-windows and triggers are excluded from this percentage because they suspend
-interval guarantees.
+For linked intervals, each stage reserves the longest dependency startup
+in the group, its own run time and its own dependency shutdown time. The
+period is the shortest `run + max-off` in the group.
+
+OctoSerat rejects a stage whose total exceeds 100%. This estimate cannot
+guarantee every deadline. Timed work and waiting for a linked stage may
+delay intervals. Windows and triggers are excluded from the percentage.
 
 ## Command reference
 
@@ -571,6 +706,9 @@ options.
 | Command | Effect |
 | --- | --- |
 | `octoserat` | Run the configured schedule in the foreground |
+| `octoserat stage list [--json]` | Show stage IDs, names and assigned services |
+| `octoserat stage add [--name NAME]` | Create the next stage with an optional display name |
+| `octoserat stage rename --id ID --name NAME` | Change a label or use `-` to clear it |
 | `octoserat add --unit NAME.service` | Add an interval, window or trigger using the timing options above |
 | `octoserat update --unit NAME.service` | Edit the specified fields of one entry |
 | `octoserat disable --unit NAME.service` | Pause a schedule entry and retain its settings |
@@ -584,12 +722,12 @@ options.
 | `octoserat configure --config FILE` | Validate a trusted configuration and install it for the current user |
 | `octoserat --check` | Validate and print the schedule without controlling services |
 | `octoserat --config FILE` | Use a specific schedule for this invocation |
-| `octoserat --once`, `octoserat --cycles COUNT` | Run one or a specified number of primary lifecycles and exit |
+| `octoserat --once`, `octoserat --cycles COUNT` | Limit starts across all stages, counting a linked group as one start, then wait for started work to finish |
 | `octoserat --help`, `octoserat --version` | Show available options or the installed version |
 
 ## Development and distribution
 
-From a checkout with Bash, Make and the Debian package-building tools,
+From a checkout with Bash 5.1 or newer, Make and the Debian package-building tools,
 run the commands below. The JSON tests also need `jq` at test time.
 
 ```bash
@@ -598,11 +736,12 @@ make test
 make deb
 ```
 
-`src/octoserat` implements the scheduler and `systemd/octoserat.service` is
-its user unit. The repository includes Bash regression tests for interval and
-fixed-time scheduling, preemption, dependency order, locking and configuration
-editing. CI also exercises the installed package with a real systemd user
-manager. Packaging changes must preserve the same scheduling rules.
+`src/octoserat` is the entry point and `systemd/octoserat.service` is its
+user unit. Bash regression tests cover stage assignments, synchronized
+starts, interval and fixed-time scheduling, preemption, dependency order,
+locking and configuration editing. CI also exercises the installed package
+with a real systemd user manager. Packaging changes must preserve the same
+scheduling rules.
 
 ### Roadmap
 

@@ -3,33 +3,42 @@
 # This is a trusted shell configuration sourced by OctoSerat. Keep the
 # installed copy private to your user (mode 0600).
 
-# Interval service without dependencies.
+# Names are optional. Services without --stage always belong to A.
+octoserat_stage --id A --name "Displays"
+octoserat_stage --id B --name "Reports"
+
+# Interval service on the default stage.
 octoserat_service \
     --unit "service-one.service" \
     --run 1m \
     --off 10m \
     --max-off 11m
 
-# Interval service with dependencies.
+# Start both interval services together after the helpers warm up.
+# The first stops after one minute and the second after five minutes.
+# Their common start-to-start range is 11 to 12 minutes.
 octoserat_service \
     --unit "service-two.service" \
+    --stage B \
+    --sync-with "service-one.service" \
     --run 5m \
     --off 5m \
-    --max-off 6m \
+    --max-off 7m \
     --dependencies "helper-one.service helper-two.service" \
     --dependency-startup 5s \
     --dependency-shutdown 1s
 
-# Fixed-time service that runs every day.
+# This daily window interrupts only Stage A.
 octoserat_timed_service \
     --unit "daily-window.service" \
     --schedule daily \
     --start 08:00 \
     --end 09:00
 
-# Fixed-time service that runs every Friday and crosses midnight.
+# This Friday window on B crosses midnight and has no link to A.
 octoserat_timed_service \
     --unit "friday-window.service" \
+    --stage B \
     --schedule weekly \
     --day Friday \
     --start 22:00 \
@@ -45,3 +54,6 @@ octoserat_timed_service \
     --dependencies "monthly-helper.service" \
     --dependency-startup 10s \
     --dependency-shutdown 2s
+
+# To add a finite daily job on B, uncomment the following declaration.
+# octoserat_timed_service --unit "report.service" --stage B --schedule daily --trigger 03:00

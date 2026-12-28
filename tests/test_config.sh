@@ -252,6 +252,141 @@ test_example_config_is_valid() {
     assert_eq service-one.service "${SERVICE_UNITS[0]}"
 }
 
+test_implicit_stage_for_legacy_entries() {
+    reset_configuration
+    octoserat_service --unit a.service --run 1 --off 2
+    octoserat_timed_service --unit b.service --schedule daily --start 08:00 --end 09:00
+    octoserat_timed_service --unit c.service --schedule daily --trigger 10:00
+    octoserat_disabled octoserat_service --unit d.service --run 3 --off 5
+    validate_configuration
+    assert_eq A "${STAGE_IDS[*]}"
+    local unit
+    for unit in a.service b.service c.service d.service; do
+        assert_eq A "${UNIT_STAGE[$unit]}"
+        assert_eq '' "${UNIT_SYNC[$unit]}"
+    done
+    assert_eq a.service "${GROUP_MEMBERS[a.service]}"
+    assert_eq '' "${SYNC_GROUP[d.service]-}"
+}
+
+test_stage_registry() {
+    reset_configuration
+    assert_eq B "$(next_stage_id)"
+    octoserat_service --unit b.service --stage Z --run 5 --off 5
+    octoserat_stage --name 'User "display" & reports' --id Z
+    assert_eq 'A Z' "${STAGE_IDS[*]}"
+    assert_eq AA "$(next_stage_id)"
+    octoserat_stage --id AZ
+    assert_eq BA "$(next_stage_id)"
+    octoserat_stage --id ZZ
+    octoserat_stage --id Y
+    assert_eq AAA "$(next_stage_id)"
+    validate_configuration
+    assert_contains "$(print_schedule)" 'Stage Z (User "display" & reports)'
+    if octoserat_stage --id Z; then fail "duplicate stage declaration"; fi
+    if octoserat_stage --id A --name $'line\nbreak'; then fail "multiline name"; fi
+    if octoserat_stage --id 1; then fail "numeric stage ID"; fi
+    if octoserat_service --unit bad.service --stage ab --run 5 --off 5; then fail "lowercase stage"; fi
+    if octoserat_timed_service --unit bad.service --stage 'A B' --schedule daily --trigger 08:00; then
+        fail "invalid timed stage"
+    fi
+    reset_configuration
+    assert_eq A "${STAGE_IDS[*]}"
+    assert_eq '' "${STAGE_NAME[A]}"
+    octoserat_stage --id A --name 'Empty stage'
+    validate_configuration
+    assert_contains "$(print_schedule)" 'No enabled services on this stage.'
+}
+
+test_capacity_is_per_stage() {
+    reset_configuration
+    octoserat_service --unit a.service --run 9 --off 1
+    octoserat_service --unit b.service --run 9 --off 1 --stage B
+    validate_configuration
+    assert_eq 900000 "${STAGE_UTILIZATION[A]}"
+    assert_eq 900000 "${STAGE_UTILIZATION[B]}"
+    octoserat_service --unit c.service --run 2 --off 8 --stage B
+    if validate_configuration; then fail "overloaded stage B"; fi
+}
+
+test_transitive_sync_group() {
+    reset_configuration
+    # Links may point forward, backward or in both directions. Group members
+    # retain declaration order, and unequal runs have a common 20s period.
+    octoserat_service --unit a.service --run 4 --off 14 --max-off 20 --sync-with d.service
+    octoserat_service --unit b.service --stage B --run 8 --off 12 --sync-with c.service
+    octoserat_service --unit c.service --stage C --run 5 --off 15 --sync-with d.service \
+        --dependencies helper.service --dependency-startup 2
+    octoserat_service --unit d.service --stage D --run 8 --off 12 --sync-with c.service
+    validate_configuration
+    assert_eq a.service "${SYNC_GROUP[b.service]}"
+    assert_eq 'a.service b.service c.service d.service' "${GROUP_MEMBERS[a.service]}"
+    assert_eq 20 "${GROUP_PERIOD[a.service]}"
+    assert_eq 2 "${GROUP_WARMUP[a.service]}"
+    assert_eq 300000 "${STAGE_UTILIZATION[A]}"
+    assert_eq 500000 "${STAGE_UTILIZATION[B]}"
+}
+
+test_sync_rejects_infeasible_intervals() {
+    reset_configuration
+    octoserat_service --unit a.service --run 5 --off 5 --sync-with b.service
+    octoserat_service --unit b.service --stage B --run 5 --off 6
+    if validate_configuration; then fail "disjoint repeat periods"; fi
+    reset_configuration
+    octoserat_service --unit a.service --run 9 --off 1 --max-off 10 --sync-with b.service
+    octoserat_service --unit b.service --stage B --run 5 --off 5 \
+        --dependencies helper.service --dependency-startup 2
+    if validate_configuration; then fail "group warm-up exceeds the tightest period"; fi
+}
+
+test_sync_rejects_bad_links() {
+    reset_configuration
+    if octoserat_service --unit a.service --run 1 --off 2 --sync-with a.service; then fail "self link"; fi
+    if octoserat_service --unit a.service --run 1 --off 2 --sync-with ''; then fail "empty link"; fi
+    octoserat_service --unit a.service --run 1 --off 2 --sync-with b.service
+    if validate_configuration; then fail "missing peer"; fi
+    octoserat_service --unit b.service --stage B --run 1 --off 2
+    octoserat_service --unit c.service --run 1 --off 2 --sync-with b.service
+    if validate_configuration; then fail "transitive same-stage conflict"; fi
+    reset_configuration
+    octoserat_service --unit a.service --run 1 --off 2
+    octoserat_timed_service --unit b.service --stage B --schedule daily --trigger 10:00 --sync-with a.service
+    if validate_configuration; then fail "mixed interval and calendar clocks"; fi
+}
+
+test_sync_timed_entries() {
+    reset_configuration
+    octoserat_timed_service --unit a.service --schedule weekly --day Friday --start 08:00:00 --end 09:00
+    octoserat_timed_service --unit b.service --stage B --schedule weekly --day 5 --trigger 08:00 \
+        --sync-with a.service --dependencies helper.service --dependency-startup 30s
+    validate_configuration
+    assert_eq 'a.service b.service' "${GROUP_MEMBERS[a.service]}"
+    assert_eq 30 "${GROUP_WARMUP[a.service]}"
+    assert_contains "$(print_schedule)" 'Synchronized start: a.service b.service'
+    octoserat_timed_service --unit c.service --stage C --schedule weekly --day Friday --trigger 08:00:01 --sync-with b.service
+    if validate_configuration; then fail "different timed starts"; fi
+    reset_configuration
+    octoserat_timed_service --unit a.service --schedule weekly --day Friday --trigger 08:00
+    octoserat_timed_service --unit b.service --stage B --schedule weekly --day Saturday --trigger 08:00 --sync-with a.service
+    if validate_configuration; then fail "different timed recurrence"; fi
+}
+
+test_disabled_sync_links() {
+    reset_configuration
+    octoserat_service --unit a.service --run 1 --off 2 --sync-with b.service
+    octoserat_disabled octoserat_service --unit b.service --stage B --run 1 --off 2 --sync-with c.service
+    octoserat_service --unit c.service --stage C --run 1 --off 2
+    validate_configuration
+    assert_eq B "${UNIT_STAGE[b.service]}"
+    assert_eq a.service "${GROUP_MEMBERS[a.service]}"
+    assert_eq c.service "${GROUP_MEMBERS[c.service]}"
+    assert_eq '' "${ALLOWED_UNITS[b.service]-}"
+    local output
+    output=$(print_schedule)
+    assert_contains "$output" 'Paused synchronization (disabled service): a.service and b.service'
+    assert_contains "$output" 'Paused synchronization (disabled service): b.service and c.service'
+}
+
 run_test "parse seconds" test_parse_seconds
 run_test "parse minute/hour/day" test_parse_larger_units
 run_test "reject malformed duration" test_reject_malformed_duration
@@ -282,5 +417,13 @@ run_test "reject equal fixed times" test_reject_equal_fixed_times
 run_test "allow-list declared units" test_allowlist_contains_only_declared_units
 run_test "config errors are retained" test_config_registration_error_is_not_hidden
 run_test "example config validates" test_example_config_is_valid
+run_test "all legacy modes and disabled entries default to A" test_implicit_stage_for_legacy_entries
+run_test "stage registration, names and ID carry" test_stage_registry
+run_test "each stage has independent capacity" test_capacity_is_per_stage
+run_test "forward, chained and reciprocal links preserve declaration order" test_transitive_sync_group
+run_test "reject impossible synchronized intervals" test_sync_rejects_infeasible_intervals
+run_test "reject invalid synchronization links" test_sync_rejects_bad_links
+run_test "validate synchronized windows and triggers" test_sync_timed_entries
+run_test "disabling a primary pauses incoming and outgoing links" test_disabled_sync_links
 
 finish_tests

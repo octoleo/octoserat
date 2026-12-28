@@ -7,7 +7,7 @@ test:
 	bash tests/run-tests.sh
 
 check:
-	@for file in src/octoserat lib/octoserat/configure lib/octoserat/commands completions/octoserat scripts/*.sh tests/*.sh packaging/debian/{postinst,prerm,postrm}; do bash -n "$$file" || exit; done
+	@for file in src/octoserat lib/octoserat/* completions/octoserat scripts/*.sh tests/*.sh packaging/debian/{postinst,prerm,postrm}; do bash -n "$$file" || exit; done
 	./src/octoserat --config config/octoserat.conf.example --check
 
 deb:
@@ -21,6 +21,7 @@ install:
 	gzip -9nc man/man1/octoserat.1 > "$(DESTDIR)/usr/share/man/man1/octoserat.1.gz"
 	install -Dm755 lib/octoserat/configure "$(DESTDIR)/usr/lib/octoserat/configure"
 	install -Dm644 lib/octoserat/commands "$(DESTDIR)/usr/lib/octoserat/commands"
+	install -m644 lib/octoserat/{stages,coordinator} "$(DESTDIR)/usr/lib/octoserat/"
 	install -Dm644 VERSION "$(DESTDIR)/usr/share/octoserat/VERSION"
 	install -Dm644 systemd/octoserat.service "$(DESTDIR)/usr/lib/systemd/user/octoserat.service"
 	install -Dm644 systemd/50-octoserat.preset "$(DESTDIR)/usr/lib/systemd/user-preset/50-octoserat.preset"

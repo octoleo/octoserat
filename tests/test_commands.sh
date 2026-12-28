@@ -297,7 +297,7 @@ test_disabled_wizard_and_last_removal() {
     assert_eq '' "$(<"$calls")"
     reject add --unit job.service --run 1m --off 10m
     # Confirm editing and accept defaults, including the disabled state.
-    printf 'y\n\n\n\n\n\n\nn\n' | "$CLI" configure
+    printf 'y\n\n\n\n\n\n\n\nn\ny\n' | "$CLI" configure
     json_matches '.enabled == false and .max_off == "11m"' show --unit job.service
     cli enable --unit job.service
     json_matches '.enabled == true' show --unit job.service
@@ -334,6 +334,94 @@ SCHEDULE
     cmp "$config" "$HOME/original"
 }
 
+test_stage_registry() {
+    setup
+    json_matches '. == [{"id":"A","name":"","units":[]}]' stage list
+    cli stage add --dry-run --name 'Preview only'
+    [[ ! -e $config ]] || fail 'stage preview wrote a schedule'
+    cli stage add --name 'Office "A" \ West'
+    cli stage rename --id A --name 'Display group'
+    json_matches 'map(.id) == ["A","B"] and .[1].name == "Office \"A\" \\ West"' stage list
+    cli add --unit job.service --stage B --trigger 08:00
+    json_matches '.stage == "B" and .stage_name == "Office \"A\" \\ West" and .sync_with == ""' show --unit job.service
+    cp "$config" "$HOME/previous"
+    : > "$calls"
+    cli stage rename --id B --name 'Office "A" \ West'
+    cli stage rename --id B --name 'Replacement' --dry-run
+    reject stage rename --id C --name 'Unknown'
+    reject stage rename --id B --name $'line\nbreak'
+    reject stage add --id C
+    reject stage add --name
+    reject stage list --dry-run
+    reject stage add --json
+    cmp "$HOME/previous" "$config"
+    assert_eq '' "$(<"$calls")"
+    cli stage rename --id B --name -
+    json_matches '.[1].name == "" and .[1].units == ["job.service"]' stage list
+    cli update --unit job.service --stage Z
+    cli remove --unit job.service
+    cli stage add
+    json_matches 'map(.id) == ["A","B","Z","AA"] and all(.[]; .units == [])' stage list
+}
+
+test_service_stage_and_sync() {
+    setup
+    mkdir -p "${config%/*}"
+    cat > "$HOME/original" <<'SCHEDULE'
+# Custom settings and comments remain intact.
+export TZ=Africa/Windhoek
+octoserat_service --unit left.service --run 2m --off 8m
+SCHEDULE
+    cp "$HOME/original" "$config"
+    json_matches '.[0].stage == "A" and .[0].stage_name == ""' list
+    cli update --unit left.service --stage A --sync-with -
+    assert_eq 0 "$(backup_count)"
+    cli stage rename --id A --name 'First screen'
+    head -n 3 "$config" | cmp - "$HOME/original"
+    cli add --unit right.service --stage B --run 3m --off 7m --sync-with left.service
+    cli disable --unit right.service
+    cli update --unit right.service --stage C
+    json_matches '.enabled == false and .stage == "C" and .sync_with == "left.service"' show --unit right.service
+    json_matches 'any(.[]; .id == "C" and .units == ["right.service"])' stage list
+    cli enable --unit right.service
+    cp "$config" "$HOME/previous"
+    : > "$calls"
+    reject update --unit right.service --stage A
+    reject update --unit right.service --sync-with missing.service
+    reject update --unit right.service --stage a
+    reject remove --unit left.service
+    cli update --unit right.service --stage A --sync-with - --dry-run
+    cmp "$config" "$HOME/previous"
+    assert_eq '' "$(<"$calls")"
+    cli update --unit right.service --stage A --sync-with -
+    json_matches '.stage == "A" and .stage_name == "First screen" and .sync_with == ""' show --unit right.service
+    cli add --unit window.service --stage B --schedule daily --start 06:00 --end 08:00
+    cli add --unit trigger.service --stage C --trigger 06:00:00 --sync-with window.service
+    json_matches '.stage == "C" and .trigger == "06:00:00" and .sync_with == "window.service"' show --unit trigger.service
+    reject update --unit trigger.service --trigger 09:00
+    cli update --unit window.service --end 09:00
+    json_matches '.stage == "B" and .end == "09:00"' show --unit window.service
+}
+
+test_preserve_dynamic_stages() {
+    setup
+    mkdir -p "${config%/*}"
+    cat > "$config" <<'SCHEDULE'
+label='Variable name'
+octoserat_stage --id B --name "$label"
+return 0
+SCHEDULE
+    cp "$config" "$HOME/original"
+    reject stage rename --id B --name Other
+    reject stage add
+    cmp "$config" "$HOME/original"
+    assert_eq 0 "$(backup_count)"
+    assert_eq '' "$(<"$calls")"
+}
+
+run_test "stage labels, JSON, validation, dry runs and identifiers after Z" test_stage_registry
+run_test "stage moves and links survive edits and disabled services" test_service_stage_and_sync
+run_test "dynamic stage declarations and unreachable changes are preserved" test_preserve_dynamic_stages
 run_test "CLI adds interval and fixed services and reports JSON" test_interval_and_fixed_windows
 run_test "CLI adds and edits daily, weekly and monthly triggers" test_recurring_triggers
 run_test "switching between triggers and windows requires explicit timing" test_switch_between_trigger_and_window
