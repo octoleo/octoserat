@@ -1,0 +1,447 @@
+# Multi-stage run loop. Only the parent owns schedule state and the daemon lock.
+# systemctl clients run asynchronously, so even a slow Type=oneshot start, a
+# trigger waiting for exit, or a long stop cannot block another stage's clock.
+
+declare -A OWNER=() PHASE=() AT=() UNTIL=() HELD=() USERS=()
+declare -A CLIENT=() ACTION=() PENDING=()
+declare -A FINAL_USER=() DISPATCHED=() OCCURRENCE=() EXPIRES=() WINDOW_END=() FIRST=()
+declare -A WARM=() COOL=() HELPERS=()
+declare -A PREPARING=()
+TIMER_PID=""
+
+# wake_at, changed and admitted are local to the enclosing run loop.
+wake_at() {
+    if ((next_wake == 0 || $1 < next_wake)); then next_wake=$1; fi
+}
+
+launch_client() {
+    local unit=$1 action=$2 pid
+    assert_allowed_unit "$unit" || return 1
+    case $action in
+        trigger) systemctl --user --wait start -- "$unit" & ;;
+        start|stop) systemctl --user "$action" -- "$unit" & ;;
+        *) return 1 ;;
+    esac
+    pid=$!
+    CLIENT[$pid]=$unit
+    ACTION[$pid]=$action
+    PENDING[$unit]=$pid
+}
+
+cancel_client() {
+    local pid=${PENDING[$1]:-}
+    [[ -n $pid ]] || return 0
+    kill "$pid" 2>/dev/null || :
+    wait "$pid" 2>/dev/null || :
+    unset 'CLIENT[$pid]' 'ACTION[$pid]' 'PENDING[$1]'
+}
+
+cancel_timer() {
+    if [[ -n $TIMER_PID ]]; then
+        kill "$TIMER_PID" 2>/dev/null || :
+        wait "$TIMER_PID" 2>/dev/null || :
+        TIMER_PID=''
+    fi
+}
+
+# On failure or signal, cancel outstanding clients before stopping their
+# targets. Stop all primaries before any shared helper, once per helper.
+stop_stages() {
+    local unit pid i dep
+    local -a held=()
+    local -A stopped=()
+    cancel_timer
+    for pid in "${!CLIENT[@]}"; do cancel_client "${CLIENT[$pid]}"; done
+    for unit in "${!PHASE[@]}"; do
+        case ${PHASE[$unit]} in
+            starting|running|trigger|stopping) stop_unit "$unit" || : ;;
+        esac
+    done
+    for unit in "${!PHASE[@]}"; do
+        read -r -a held <<< "${HELD[$unit]}"
+        for ((i=${#held[@]}-1; i>=0; i--)); do
+            dep=${held[i]}
+            [[ -z ${stopped[$dep]+x} ]] || continue
+            stop_unit "$dep" || :
+            stopped[$dep]=1
+        done
+    done
+    PHASE=()
+    OWNER=()
+    USERS=()
+}
+
+# Release in reverse order. Keep a final reference until an asynchronous
+# stop completes, so another stage can never race that stop with a start.
+release_helpers() {
+    local unit=$1 dep refs
+    while [[ -n ${HELD[$unit]} ]]; do
+        dep=${HELD[$unit]##* }
+        [[ -z ${PENDING[$dep]+x} ]] || return 0
+        refs=${USERS[$dep]}
+        if ((refs == 1)); then
+            USERS[$dep]=0
+            FINAL_USER[$dep]=$unit
+            log "stopping $dep"
+            launch_client "$dep" stop || return 1
+            return 0
+        elif ((refs > 1)); then
+            USERS[$dep]=$((refs - 1))
+        fi
+        if [[ ${HELD[$unit]} == *' '* ]]; then
+            HELD[$unit]=${HELD[$unit]% *}
+        else
+            HELD[$unit]=''
+        fi
+    done
+    unset 'OWNER[${UNIT_STAGE[$unit]}]' 'PHASE[$unit]' 'HELD[$unit]'
+    changed=1
+}
+
+# Acquire helpers in declaration order. A second user waits for an in-flight
+# start to finish, then acquires the already running helper.
+prepare_helpers() {
+    local unit=$1 dep refs last
+    if ((AT[$unit] > now)); then wake_at "${AT[$unit]}"; return 0; fi
+    last=${HELD[$unit]##* }
+    if [[ -n $last && -n ${PENDING[$last]+x} ]]; then return 0; fi
+    for dep in ${HELPERS[$unit]}; do
+        [[ " ${HELD[$unit]} " != *" $dep "* ]] || continue
+        [[ -z ${PENDING[$dep]+x} ]] || return 0
+        refs=${USERS[$dep]:-0}
+        HELD[$unit]+="${HELD[$unit]:+ }$dep"
+        USERS[$dep]=$((refs + 1))
+        if ((refs == 0)); then
+            log "starting $dep"
+            launch_client "$dep" start || return 1
+            return 0
+        fi
+    done
+    PHASE[$unit]=warm
+    AT[$unit]=$((now + WARM[$unit]))
+    changed=1
+}
+
+# Advance one member independently after its start request.
+advance_member() {
+    local unit=$1
+    case ${PHASE[$unit]} in
+        prepare) prepare_helpers "$unit" || return 1 ;;
+        warm) if ((AT[$unit] > now)); then wake_at "${AT[$unit]}"; fi ;;
+        running|cooling)
+            if ((AT[$unit] > now)); then
+                wake_at "${AT[$unit]}"
+            elif [[ ${PHASE[$unit]} == running ]]; then
+                log "stage ${UNIT_STAGE[$unit]} stopping $unit"
+                PHASE[$unit]=stopping
+                launch_client "$unit" stop || return 1
+            else
+                PHASE[$unit]=release
+                changed=1
+            fi ;;
+        release) release_helpers "$unit" || return 1 ;;
+    esac
+}
+
+client_finished() {
+    local pid=$1 status=$2 unit=${CLIENT[$1]} action=${ACTION[$1]}
+    unset 'CLIENT[$pid]' 'ACTION[$pid]' 'PENDING[$unit]'
+    if ((status)); then
+        error "$action failed for $unit (systemctl exit $status)"
+        return 1
+    fi
+    if [[ -z ${PRIMARY_KIND[$unit]+x} ]]; then
+        if [[ $action == stop ]]; then
+            local holder=${FINAL_USER[$unit]}
+            HELD[$holder]=${HELD[$holder]%"$unit"}
+            HELD[$holder]=${HELD[$holder]% }
+            unset 'FINAL_USER[$unit]' 'USERS[$unit]'
+        fi
+        return 0
+    fi
+    if [[ $action == start ]]; then
+        PHASE[$unit]=running
+        if [[ ${PRIMARY_KIND[$unit]} == interval ]]; then
+            AT[$unit]=$((now + SERVICE_RUN[$unit]))
+        else
+            AT[$unit]=${UNTIL[$unit]}
+        fi
+    else
+        if [[ ${PRIMARY_KIND[$unit]} == interval ]]; then
+            SERVICE_LAST_STOP[$unit]=$now
+        fi
+        PHASE[$unit]=cooling
+        AT[$unit]=$((now + COOL[$unit]))
+    fi
+}
+
+# One interruptible wait, with a timer only when there is a future deadline.
+# There is no polling loop and no sleeping worker per idle stage.
+wait_for_event() {
+    local finished status=0 delay
+    # Bash may have reaped a short-lived client while running another command.
+    # Such a job can still be waited for by PID even when wait -n skips it.
+    for finished in "${!CLIENT[@]}"; do
+        if ! kill -0 "$finished" 2>/dev/null; then
+            wait "$finished" || status=$?
+            client_finished "$finished" "$status"
+            return $?
+        fi
+    done
+    if ((next_wake)); then
+        delay=$((next_wake - $(now_epoch)))
+        ((delay > 0)) || return 0
+        sleep "$delay" &
+        TIMER_PID=$!
+    fi
+    wait -n -p finished || status=$?
+    if [[ ${finished:-} == "$TIMER_PID" && -n $TIMER_PID ]]; then
+        TIMER_PID=''
+        return 0
+    fi
+    cancel_timer
+    ((SHUTDOWN_REQUESTED == 0)) || return 0
+    if [[ -z ${finished:-} ]]; then
+        error "no pending client or wake-up for active stages"
+        return 1
+    fi
+    [[ -n ${CLIENT[$finished]+x} ]] || return 0
+    now=$(now_epoch)
+    client_finished "$finished" "$status"
+}
+
+# Calendar calculations are cached until the occurrence expires or is used.
+# All members have the same start. The first deadline to close determines
+# admission, but after launch each window has its own end and triggers wait
+# for actual completion.
+calendar_slot() {
+    local group=$1 start unit end expires=0 pending=1
+    if [[ -n ${OCCURRENCE[$group]+x} ]] && ((now < EXPIRES[$group])); then return 0; fi
+    start=$(timed_recent_start "$group" "$now") || return 1
+    while :; do
+        for unit in ${GROUP_MEMBERS[$group]}; do
+            end=$(timed_window_end "$unit" "$start") || return 1
+            WINDOW_END[$unit]=$end
+            if ((expires == 0 || end < expires)); then expires=$end; fi
+            if [[ -z ${TIMED_END[$unit]} ]] && ! trigger_pending "$unit" "$start"; then
+                pending=0
+            fi
+        done
+        if ((expires > now && pending && start > ${DISPATCHED[$group]:-0})); then break; fi
+        start=$(timed_next_start "$group" "$now") || return 1
+        # A bad claim or a clock rewind must never spin on the next slot.
+        if ((start <= ${OCCURRENCE[$group]:-0} || start <= ${DISPATCHED[$group]:-0})); then
+            OCCURRENCE[$group]=$start
+            EXPIRES[$group]=$start
+            return 0
+        fi
+        expires=0
+        pending=1
+        OCCURRENCE[$group]=$start
+    done
+    OCCURRENCE[$group]=$start
+    EXPIRES[$group]=$expires
+}
+
+reserve_group() {
+    local group=$1 unit stage target=$((now + GROUP_WARMUP[$1]))
+    if [[ ${PRIMARY_KIND[$group]} == timed ]] && ((OCCURRENCE[$group] > target)); then
+        target=${OCCURRENCE[$group]}
+    fi
+    for unit in ${GROUP_MEMBERS[$group]}; do
+        stage=${UNIT_STAGE[$unit]}
+        OWNER[$stage]=$unit
+        PHASE[$unit]=prepare
+        HELD[$unit]=''
+        AT[$unit]=$((target - WARM[$unit]))
+        if [[ ${PRIMARY_KIND[$unit]} == timed ]]; then UNTIL[$unit]=${WINDOW_END[$unit]}; fi
+    done
+    PREPARING[$group]=1
+    ((admitted += 1))
+    changed=1
+}
+
+cancel_preparation() {
+    local group=$1 unit
+    for unit in ${GROUP_MEMBERS[$group]}; do PHASE[$unit]=release; done
+    unset 'PREPARING[$group]'
+    admitted=$((admitted - 1))
+    changed=1
+}
+
+start_ready_group() {
+    local group=$1 unit
+    if [[ ${PRIMARY_KIND[$group]} == timed ]]; then
+        if ((now >= EXPIRES[$group])); then
+            warn "missed the start window for ${GROUP_MEMBERS[$group]}"
+            cancel_preparation "$group"
+            return 0
+        fi
+        wake_at "${EXPIRES[$group]}"
+    fi
+    for unit in ${GROUP_MEMBERS[$group]}; do
+        [[ ${PHASE[$unit]} == warm ]] && ((AT[$unit] <= now)) || return 0
+    done
+    if [[ ${PRIMARY_KIND[$group]} == timed ]]; then
+        # Claim every trigger before sending any request to systemd.
+        for unit in ${GROUP_MEMBERS[$group]}; do
+            if [[ -z ${TIMED_END[$unit]} ]]; then
+                claim_trigger "$unit" "${OCCURRENCE[$group]}" || return 1
+            fi
+        done
+        DISPATCHED[$group]=${OCCURRENCE[$group]}
+        unset 'EXPIRES[$group]' 'OCCURRENCE[$group]'
+    fi
+    unset 'PREPARING[$group]'
+    log "starting ${GROUP_MEMBERS[$group]}"
+    for unit in ${GROUP_MEMBERS[$group]}; do
+        if [[ ${PRIMARY_KIND[$unit]} == timed && -z ${TIMED_END[$unit]} ]]; then
+            PHASE[$unit]=trigger
+            launch_client "$unit" trigger || return 1
+        else
+            PHASE[$unit]=starting
+            launch_client "$unit" start || return 1
+            if [[ ${PRIMARY_KIND[$unit]} == interval ]]; then unset 'FIRST[${UNIT_STAGE[$unit]}]'; fi
+        fi
+    done
+    changed=1
+}
+
+# A takeover before the common start cancels the entire reservation. After
+# launch, only the interval on the affected stage yields, even for a link.
+yield_interval() {
+    local unit=$1
+    case ${PHASE[$unit]} in
+        prepare|warm) cancel_preparation "${SYNC_GROUP[$unit]}" ;;
+        starting|running)
+            log "stage ${UNIT_STAGE[$unit]} yielding $unit to a fixed-time service"
+            cancel_client "$unit"
+            PHASE[$unit]=stopping
+            launch_client "$unit" stop || return 1 ;;
+        cooling) PHASE[$unit]=release; changed=1 ;;
+    esac
+}
+
+# Timed work is considered first in declaration order. A group waits behind
+# an already running calendar job. Reserve its stages together once possible.
+admit_timed() {
+    local group unit stage owner dispatch busy waiting
+    for group in "${TIMED_UNITS[@]}"; do
+        [[ ${SYNC_GROUP[$group]} == "$group" && -z ${PREPARING[$group]+x} ]] || continue
+        calendar_slot "$group" || return 1
+        dispatch=$((OCCURRENCE[$group] - GROUP_WARMUP[$group]))
+        if ((dispatch > now)); then wake_at "$dispatch"; continue; fi
+        wake_at "${EXPIRES[$group]}"
+        ((EXPIRES[$group] > OCCURRENCE[$group])) || continue
+        busy=0
+        for unit in ${GROUP_MEMBERS[$group]}; do
+            stage=${UNIT_STAGE[$unit]}
+            owner=${OWNER[$stage]:-}
+            if [[ -n ${reserved[$stage]+x} || ( -n $owner && ${PRIMARY_KIND[$owner]} == timed ) ]]; then
+                busy=1
+                break
+            fi
+        done
+        ((busy == 0)) || continue
+        waiting=0
+        for unit in ${GROUP_MEMBERS[$group]}; do
+            stage=${UNIT_STAGE[$unit]}
+            reserved[$stage]=1
+            owner=${OWNER[$stage]:-}
+            if [[ -n $owner ]]; then
+                yield_interval "$owner" || return 1
+                waiting=1
+            fi
+        done
+        if ((waiting == 0 && (limit == 0 || admitted < limit))); then
+            reserve_group "$group"
+        fi
+    done
+}
+
+# A group becomes eligible when its last member is eligible and inherits
+# the earliest member deadline. Prioritize the first declaration at startup.
+# Use one ordering for every stage, so two competing groups cannot each
+# hold half of the other's reservation.
+admit_intervals() {
+    local group unit stage owner eligible deadline candidate first busy winner best
+    local -A priorities=()
+    for group in "${SERVICE_UNITS[@]}"; do
+        [[ ${SYNC_GROUP[$group]} == "$group" ]] || continue
+        eligible=0 deadline=0 first=1 busy=0
+        for unit in ${GROUP_MEMBERS[$group]}; do
+            stage=${UNIT_STAGE[$unit]}
+            owner=${OWNER[$stage]:-}
+            if [[ -n ${reserved[$stage]+x} || -n ${PHASE[$unit]+x} ||
+                  ( -n $owner && ${PRIMARY_KIND[$owner]} == timed ) ]]; then
+                busy=1
+                break
+            fi
+            [[ ${FIRST[$stage]:-} == "$unit" ]] || first=0
+            candidate=$((SERVICE_LAST_STOP[$unit] + SERVICE_OFF[$unit]))
+            if ((candidate > eligible)); then eligible=$candidate; fi
+            candidate=$((SERVICE_LAST_STOP[$unit] + SERVICE_MAX_OFF[$unit]))
+            if ((deadline == 0 || candidate < deadline)); then deadline=$candidate; fi
+        done
+        ((busy == 0)) || continue
+        eligible=$((eligible - GROUP_WARMUP[$group]))
+        if ((eligible > now)); then wake_at "$eligible"; continue; fi
+        priorities[$group]=$((first ? 0 : deadline - GROUP_WARMUP[$group]))
+    done
+    while ((${#priorities[@]} && (limit == 0 || admitted < limit))); do
+        winner=''
+        for group in "${SERVICE_UNITS[@]}"; do
+            [[ -n ${priorities[$group]+x} ]] || continue
+            if [[ -z $winner ]] || ((priorities[$group] < best)); then
+                winner=$group
+                best=${priorities[$group]}
+            fi
+        done
+        unset 'priorities[$winner]'
+        busy=0
+        for unit in ${GROUP_MEMBERS[$winner]}; do
+            stage=${UNIT_STAGE[$unit]}
+            if [[ -n ${reserved[$stage]+x} ]]; then continue 2; fi
+            if [[ -n ${OWNER[$stage]+x} ]]; then busy=1; fi
+        done
+        # Hold an idle slot for a winning link while another interval finishes.
+        # Without this, offset rotations could starve a link indefinitely.
+        for unit in ${GROUP_MEMBERS[$winner]}; do reserved[${UNIT_STAGE[$unit]}]=1; done
+        ((busy == 0)) || continue
+        if ((best != 0 && best < now)); then
+            warn "${GROUP_MEMBERS[$winner]} exceeded the maximum-off dispatch deadline"
+        fi
+        reserve_group "$winner"
+    done
+}
+
+run_stages() {
+    local limit=$1 now unit group stage next_wake changed admitted=0
+    local -A reserved=()
+    FIRST=() PREPARING=() OCCURRENCE=() EXPIRES=() DISPATCHED=()
+    for unit in "${PRIMARY_UNITS[@]}"; do
+        stage=${UNIT_STAGE[$unit]}
+        if [[ ${PRIMARY_KIND[$unit]} == interval ]]; then
+            WARM[$unit]=${SERVICE_DEP_START[$unit]}
+            COOL[$unit]=${SERVICE_DEP_STOP[$unit]}
+            HELPERS[$unit]=${SERVICE_DEPENDENCIES[$unit]}
+            if [[ -z ${FIRST[$stage]+x} ]]; then FIRST[$stage]=$unit; fi
+        else
+            WARM[$unit]=${TIMED_DEP_START[$unit]}
+            COOL[$unit]=${TIMED_DEP_STOP[$unit]}
+            HELPERS[$unit]=${TIMED_DEPENDENCIES[$unit]}
+        fi
+    done
+    while ((SHUTDOWN_REQUESTED == 0)); do
+        if ((limit && admitted >= limit && ${#OWNER[@]} == 0)); then break; fi
+        next_wake=0 changed=0 reserved=()
+        now=$(now_epoch)
+        admit_timed || return 1
+        for unit in "${!PHASE[@]}"; do advance_member "$unit" || return 1; done
+        for group in "${!PREPARING[@]}"; do start_ready_group "$group" || return 1; done
+        # Re-evaluate calendar priority after releasing any stage.
+        if ((changed)); then continue; fi
+        if ((limit == 0 || admitted < limit)); then admit_intervals || return 1; fi
+        if ((changed == 0 && SHUTDOWN_REQUESTED == 0)); then wait_for_event || return 1; fi
+    done
+}

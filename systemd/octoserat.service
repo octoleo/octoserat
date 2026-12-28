@@ -1,5 +1,5 @@
 [Unit]
-Description=OctoSerat Exclusive User-Service Scheduler
+Description=OctoSerat User Service Scheduler
 Documentation=file:/usr/share/doc/octoserat/README.md
 ConditionPathExists=%h/.config/octoserat/octoserat.conf
 

@@ -17,6 +17,10 @@ SELECTED_CONFIG=""
 CONFIG_CHANGED=0
 declare -a TEMP_FILES=()
 declare -A WIZARD_PRIMARY_UNITS=()
+declare -A EDIT_STAGE_LINE=()
+declare -a EDIT_STAGE=() EDIT_SYNC=()
+declare -a CHANGED_STAGES=()
+declare -A NEW_STAGE_NAME=()
 
 # Existing configuration entries captured for the edit wizard. The manager
 # sources the trusted OctoSerat config with capture functions in place, so the
@@ -57,11 +61,18 @@ fail() {
     exit 1
 }
 
+config_error() { fail "$@"; }
+
+source "${BASH_SOURCE[0]%/*}/stages"
+source "${BASH_SOURCE[0]%/*}/commands"
+
 usage() {
     cat <<'EOF_USAGE'
 Usage: octoserat configure [OPTIONS]
 
 Create or edit interval services, fixed-time windows and recurring triggers.
+Choose a stage for each service. Use + to add one or 'rename A' to name A.
+Link compatible services on separate stages to start them together.
 Press Enter to keep a displayed default value. A changed schedule is backed
 up before replacement. Only an already active scheduler is restarted.
 
@@ -132,7 +143,7 @@ prompt_required() {
             read_answer "$prompt [$default_value]: " value
             value="${value:-$default_value}"
         else
-            read_answer "$prompt" value
+            read_answer "$prompt: " value
         fi
         value="$(trim "$value")"
     done
@@ -368,6 +379,8 @@ append_interval_config() {
         printf '\n%s' "${declaration_prefix:-}"
         printf 'octoserat_service \\\n'
         printf '    --unit %q \\\n' "$unit"
+        printf '    --stage %q \\\n' "${9}"
+        if [[ -n ${10} ]]; then printf '    --sync-with %q \\\n' "${10}"; fi
         printf '    --run %q \\\n' "$run_duration"
         printf '    --off %q \\\n' "$off_duration"
         printf '    --max-off %q' "$max_off_duration"
@@ -384,6 +397,8 @@ append_timed_config() {
         printf '\n%s' "${declaration_prefix:-}"
         printf 'octoserat_timed_service \\\n'
         printf '    --unit %q \\\n' "$unit"
+        printf '    --stage %q \\\n' "${10}"
+        if [[ -n ${11} ]]; then printf '    --sync-with %q \\\n' "${11}"; fi
         printf '    --schedule %q \\\n' "$schedule"
         if [[ -n "$day" ]]; then
             printf '    --day %q \\\n' "$day"
@@ -400,6 +415,10 @@ append_timed_config() {
 }
 
 reset_edit_entries() {
+    reset_stages
+    EDIT_STAGE_LINE=()
+    EDIT_STAGE=()
+    EDIT_SYNC=()
     EDIT_KIND=()
     EDIT_LINE=()
     EDIT_DISABLED=()
@@ -417,12 +436,15 @@ reset_edit_entries() {
 }
 
 capture_interval_entry() {
+    local stage=A sync=''
     local unit="" run_duration="" off_duration="" max_off_duration=""
     local dependencies="" dep_start="0" dep_stop="0" index
 
     while (($# > 0)); do
         case "$1" in
             --unit) unit="${2:-}"; shift 2 ;;
+            --stage) stage="${2:-}"; shift 2 ;;
+            --sync-with) sync="${2:-}"; shift 2 ;;
             --run) run_duration="${2:-}"; shift 2 ;;
             --off) off_duration="${2:-}"; shift 2 ;;
             --max-off) max_off_duration="${2:-}"; shift 2 ;;
@@ -436,6 +458,9 @@ capture_interval_entry() {
     [[ -n "$max_off_duration" ]] || max_off_duration="$off_duration"
     index="${#EDIT_KIND[@]}"
     EDIT_KIND[index]="interval"
+    register_stage "$stage"
+    EDIT_STAGE[index]=$stage
+    EDIT_SYNC[index]=$sync
     EDIT_UNIT[index]="$unit"
     EDIT_RUN[index]="$run_duration"
     EDIT_OFF[index]="$off_duration"
@@ -450,12 +475,15 @@ capture_interval_entry() {
 }
 
 capture_timed_entry() {
+    local stage=A sync=''
     local unit="" schedule="" day="" start_time="" end_time=""
     local dependencies="" dep_start="0" dep_stop="0" index trigger=""
 
     while (($# > 0)); do
         case "$1" in
             --unit) unit="${2:-}"; shift 2 ;;
+            --stage) stage="${2:-}"; shift 2 ;;
+            --sync-with) sync="${2:-}"; shift 2 ;;
             --schedule) schedule="${2:-}"; shift 2 ;;
             --day) day="${2:-}"; shift 2 ;;
             --trigger) trigger="${2:-}"; shift 2 ;;
@@ -477,6 +505,9 @@ capture_timed_entry() {
     fi
     index="${#EDIT_KIND[@]}"
     EDIT_KIND[index]="timed"
+    register_stage "$stage"
+    EDIT_STAGE[index]=$stage
+    EDIT_SYNC[index]=$sync
     EDIT_UNIT[index]="$unit"
     EDIT_RUN[index]=""
     EDIT_OFF[index]=""
@@ -503,6 +534,9 @@ load_edit_entries() {
     # from the editor and pass back only literal, NUL-delimited arguments.
     (
         octoserat_empty() { printf '%s\0' 0 0 empty 0 >&3; }
+        octoserat_stage() {
+            printf '%s\0' "${BASH_LINENO[0]}" 0 octoserat_stage "$#" "$@" >&3
+        }
         octoserat_service() {
             printf '%s\0' "${BASH_LINENO[0]}" 0 octoserat_service "$#" "$@" >&3
         }
@@ -525,6 +559,16 @@ load_edit_entries() {
         [[ $count =~ ^[1-9][0-9]*$ ]] || fail "expected a service declaration"
         mapfile -d '' -n "$count" -t args
         ((${#args[@]} == count)) || fail "incomplete declaration"
+        if [[ $kind == octoserat_stage ]]; then
+            octoserat_stage "${args[@]}"
+            if [[ ${args[0]} == --id ]]; then
+                EDIT_STAGE_LINE[${args[1]}]=$line
+            else
+                EDIT_STAGE_LINE[${args[3]}]=$line
+            fi
+            allow_empty=1
+            continue
+        fi
         EDIT_LINE+=("$line")
         EDIT_DISABLED+=("$disabled")
         case "$kind" in
@@ -566,165 +610,224 @@ prompt_unique_unit() {
     done
 }
 
-build_interactive_config() {
-    local output_file="$1" mode="${2:-replace}"
-    local service_type unit dependencies dep_start dep_stop
-    local run_duration off_duration max_off_duration off_seconds max_off_seconds
-    local schedule day start_time end_time service_count=0
+# Keep labels in memory while collecting answers. Declining the preview
+# discards every change, including any new stages.
+prompt_stage() {
+    local -n selected_stage=$1
+    local current=$2 answer id name next
+    while true; do
+        next=$(next_stage_id)
+        printf '\nStages (one primary at a time per stage)\n' >&2
+        print_stages 0 >&2
+        read_answer "Stage, + for $next or 'rename ID' [$current]: " answer
+        answer=${answer:-$current}
+        case ${answer^^} in
+            +)
+                id=$next
+                register_stage "$id" ;;
+            'RENAME '*)
+                id=${answer#* }
+                id=${id^^}
+                if ! validate_stage_id "$id" || [[ ! -v 'STAGE_NAME[$id]' ]]; then
+                    prompt_log "Use rename followed by an existing ID."
+                    continue
+                fi ;;
+            *)
+                id=${answer^^}
+                if validate_stage_id "$id" && [[ -v 'STAGE_NAME[$id]' ]]; then
+                    selected_stage=$id
+                    return
+                fi
+                prompt_log "Choose an existing stage ID or + to add $next."
+                continue ;;
+        esac
+        while true; do
+            read_answer "Stage $id name, - to clear [${STAGE_NAME[$id]}]: " name
+            name=${name:-${STAGE_NAME[$id]}}
+            [[ $name == - ]] && name=''
+            [[ $name =~ [[:cntrl:]] ]] || break
+            prompt_log "Remove control characters from the stage name."
+        done
+        if [[ $answer == + || ${STAGE_NAME[$id]} != "$name" ]]; then
+            if [[ ! -v 'NEW_STAGE_NAME[$id]' ]]; then CHANGED_STAGES+=("$id"); fi
+            NEW_STAGE_NAME[$id]=$name
+            STAGE_NAME[$id]=$name
+        fi
+        if [[ $answer == + ]]; then selected_stage=$id; return; fi
+    done
+}
 
-    if [[ "$mode" == "replace" ]]; then
+prompt_link() {
+    local index=$1 i answer current=${EDIT_SYNC[$1]} details disabled
+    local -A choices=()
+    for i in "${!EDIT_UNIT[@]}"; do
+        [[ ${EDIT_STAGE[i]} != "${EDIT_STAGE[index]}" && ${EDIT_KIND[i]} == "${EDIT_KIND[index]}" ]] || continue
+        if [[ ${EDIT_KIND[i]} == interval ]]; then
+            details="run ${EDIT_RUN[i]}, off ${EDIT_OFF[i]} to ${EDIT_MAX_OFF[i]}"
+        else
+            details="${EDIT_SCHEDULE[i]}${EDIT_DAY[i]:+ ${EDIT_DAY[i]}} at ${EDIT_START[i]}"
+        fi
+        if ((${#choices[@]} == 0)); then
+            if [[ ${EDIT_KIND[i]} == interval ]]; then
+                prompt_log "Linked intervals need a common repeat period (run plus off time)."
+            else
+                prompt_log "Linked jobs need the same recurrence, day and start time."
+            fi
+        fi
+        disabled=''
+        if ((EDIT_DISABLED[i])); then disabled=' (disabled)'; fi
+        printf '  %s  %s%s  %s\n' "${EDIT_STAGE[i]}" "${EDIT_UNIT[i]}" "$disabled" "$details" >&2
+        choices[${EDIT_UNIT[i]}]=1
+    done
+    if ((${#choices[@]} == 0)) && [[ -z $current ]]; then return; fi
+    while true; do
+        read_answer "Start with another service (unit, - for none) [${current:--}]: " answer
+        answer=${answer:-${current:--}}
+        if [[ $answer == - ]]; then EDIT_SYNC[index]=''; return; fi
+        if [[ $answer == "$current" ]] || { validate_unit_name "$answer" && [[ -v 'choices[$answer]' ]]; }; then
+            EDIT_SYNC[index]=$answer
+            return
+        fi
+        prompt_log "Enter a listed unit or - for no link."
+    done
+}
+
+# Adding and editing share the same prompts, validation and field defaults.
+prompt_entry() {
+    local index=$1 old_unit=${EDIT_UNIT[$1]-} service_type unit stage i
+    local run='' off='' max_off='' schedule='' day='' start_time='' end_time=''
+    local dependencies dep_start=0 dep_stop=0
+    service_type=${EDIT_KIND[index]:-interval}
+    if [[ -n $old_unit ]]; then
+        unset 'WIZARD_PRIMARY_UNITS[$old_unit]'
+        if [[ $service_type == timed && -z ${EDIT_END[index]} ]]; then service_type=trigger; fi
+        if ((EDIT_DISABLED[index])); then prompt_log "$old_unit remains disabled."; fi
+    else
+        EDIT_DISABLED[index]=0
+        EDIT_SYNC[index]=''
+    fi
+    service_type="$(prompt_service_type "$service_type")"
+    unit="$(prompt_unique_unit "$old_unit")"
+    prompt_stage stage "${EDIT_STAGE[index]:-A}"
+    if [[ $service_type == interval ]]; then
+        if [[ -n $old_unit ]]; then
+            run=${EDIT_RUN[index]:-1m}
+            off=${EDIT_OFF[index]:-10m}
+        fi
+        run="$(prompt_duration 'How long should it run?' "$run" true)"
+        off="$(prompt_duration 'Preferred off time?' "$off" false)"
+        while true; do
+            max_off="$(prompt_duration 'Maximum off time?' "${EDIT_MAX_OFF[index]:-$off}" false)"
+            if (($(parse_duration "$max_off") >= $(parse_duration "$off"))); then break; fi
+            prompt_log "Maximum off time must be at least the preferred off time."
+        done
+    else
+        schedule="$(prompt_schedule_type "${EDIT_SCHEDULE[index]:-daily}")"
+        case $schedule in
+            weekly) day="$(prompt_weekday "${EDIT_DAY[index]:-Monday}")" ;;
+            monthly) day="$(prompt_month_day "${EDIT_DAY[index]:-1}")" ;;
+        esac
+        if [[ -n $old_unit ]]; then
+            prompt_primary_times "$service_type" start_time end_time \
+                "${EDIT_START[index]:-08:00}" "${EDIT_END[index]:-09:00}"
+        else
+            prompt_primary_times "$service_type" start_time end_time
+        fi
+        service_type=timed
+    fi
+
+    if [[ -n $old_unit && $unit != "$old_unit" ]]; then
+        for i in "${!EDIT_SYNC[@]}"; do
+            if [[ ${EDIT_SYNC[i]} == "$old_unit" ]]; then EDIT_SYNC[i]=$unit; fi
+        done
+    fi
+    EDIT_UNIT[index]=$unit
+    EDIT_STAGE[index]=$stage
+    EDIT_KIND[index]=$service_type
+    EDIT_RUN[index]=$run
+    EDIT_OFF[index]=$off
+    EDIT_MAX_OFF[index]=$max_off
+    EDIT_SCHEDULE[index]=$schedule
+    EDIT_DAY[index]=$day
+    EDIT_START[index]=$start_time
+    EDIT_END[index]=$end_time
+    prompt_link "$index"
+
+    dependencies="$(prompt_dependencies "$unit" "${EDIT_DEPENDENCIES[index]-}")"
+    if [[ -n $dependencies ]]; then
+        dep_start="$(prompt_duration 'How long before the primary should dependencies start?' "${EDIT_DEP_START[index]:-0}" false)"
+        dep_stop="$(prompt_duration 'Delay before stopping dependencies?' "${EDIT_DEP_STOP[index]:-0}" false)"
+    fi
+    EDIT_DEPENDENCIES[index]=$dependencies
+    EDIT_DEP_START[index]=$dep_start
+    EDIT_DEP_STOP[index]=$dep_stop
+    WIZARD_PRIMARY_UNITS["$unit"]=1
+}
+
+build_interactive_config() {
+    local output_file=$1 mode=${2:-replace} index
+    local -A opts=()
+    if [[ $mode == replace ]]; then
         cat > "$output_file" <<'EOF_CONFIG'
 # OctoSerat service schedule configuration.
 # Generated by the interactive manager.
 #
 # This is a trusted shell configuration. Keep it private to your user.
 EOF_CONFIG
-        WIZARD_PRIMARY_UNITS=()
     else
-        {
-            printf '\n# Services appended by the OctoSerat manager on %s.\n' "$(date '+%Y-%m-%d %H:%M:%S')"
-        } >> "$output_file"
+        sed -i '/^octoserat_empty$/d' "$output_file"
+        printf '\n# Services appended by the OctoSerat manager on %s.\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$output_file"
     fi
-
-    log "Configure the user services OctoSerat should manage."
     log "Service names must be visible to: systemctl --user"
-
     while true; do
-        service_type="$(prompt_service_type)"
-        unit="$(prompt_unique_unit)"
-
-        if [[ "$service_type" == "interval" ]]; then
-            run_duration="$(prompt_duration 'How long should it run?' '' true)"
-            off_duration="$(prompt_duration 'Preferred off time?' '' false)"
-            while true; do
-                max_off_duration="$(prompt_duration 'Maximum off time?' "$off_duration" false)"
-                off_seconds="$(parse_duration "$off_duration")"
-                max_off_seconds="$(parse_duration "$max_off_duration")"
-                if ((max_off_seconds < off_seconds)); then
-                    prompt_log "Maximum off time must be at least the preferred off time."
-                    continue
-                fi
-                break
-            done
-        else
-            schedule="$(prompt_schedule_type)"
-            day=""
-            case "$schedule" in
-                weekly) day="$(prompt_weekday)" ;;
-                monthly) day="$(prompt_month_day)" ;;
-            esac
-            prompt_primary_times "$service_type" start_time end_time
-        fi
-
-        dependencies="$(prompt_dependencies "$unit")"
-        dep_start="0"
-        dep_stop="0"
-        if [[ -n "$dependencies" ]]; then
-            dep_start="$(prompt_duration 'How long before the primary should dependencies start?' '0' false)"
-            dep_stop="$(prompt_duration 'Delay before stopping dependencies?' '0' false)"
-        fi
-
-        if [[ "$service_type" == "interval" ]]; then
-            append_interval_config "$output_file" "$unit" "$run_duration" "$off_duration" \
-                "$max_off_duration" "$dependencies" "$dep_start" "$dep_stop"
-        else
-            append_timed_config "$output_file" "$unit" "$schedule" "$day" "$start_time" \
-                "$end_time" "$dependencies" "$dep_start" "$dep_stop"
-        fi
-
-        WIZARD_PRIMARY_UNITS["$unit"]=1
-        ((service_count += 1))
-        printf '\n'
+        index=${#EDIT_KIND[@]}
+        prompt_entry "$index"
+        render_change update "$index" "${EDIT_UNIT[index]}" "$output_file"
         prompt_yes_no 'Add another service?' n || break
     done
-
-    ((service_count > 0)) || fail "at least one service is required"
 }
 
 edit_existing_config() {
-    local input_file="$1" output_file="$2"
-    local index old_unit service_type unit dependencies dep_start dep_stop declaration_prefix
-    local run_duration off_duration max_off_duration off_seconds max_off_seconds
-    local schedule day start_time end_time
-
+    local input_file=$1 output_file=$2 index block
+    local -A opts=()
     load_edit_entries "$input_file"
-
-    cat > "$output_file" <<'EOF_CONFIG'
-# OctoSerat service schedule configuration.
-# Updated by the interactive manager.
-#
-# This is a trusted shell configuration. Keep it private to your user.
-EOF_CONFIG
-
-    if ((${#EDIT_KIND[@]} == 0)); then
-        echo octoserat_empty >> "$output_file"
-        return 0
-    fi
-    log "Editing ${#EDIT_KIND[@]} existing service declaration(s)."
-    log "Press Enter at a prompt to keep the value shown in brackets."
-
-    for ((index = 0; index < ${#EDIT_KIND[@]}; index++)); do
-        old_unit="${EDIT_UNIT[index]}"
-        declaration_prefix=""
-        if ((EDIT_DISABLED[index])); then
-            declaration_prefix="octoserat_disabled "
-            prompt_log "$old_unit remains disabled."
-        fi
-        printf '\n' >&2
-        prompt_log "Service $((index + 1)) of ${#EDIT_KIND[@]}: $old_unit"
-
-        # Temporarily release this service's current unit name so keeping the
-        # default does not look like a duplicate. All other existing and newly
-        # edited units remain reserved.
-        unset 'WIZARD_PRIMARY_UNITS[$old_unit]'
-
-        service_type="${EDIT_KIND[index]}"
-        if [[ $service_type == timed && -z ${EDIT_END[index]} ]]; then service_type=trigger; fi
-        service_type="$(prompt_service_type "$service_type")"
-        unit="$(prompt_unique_unit "$old_unit")"
-
-        if [[ "$service_type" == "interval" ]]; then
-            run_duration="$(prompt_duration 'How long should it run?' "${EDIT_RUN[index]:-1m}" true)"
-            off_duration="$(prompt_duration 'Preferred off time?' "${EDIT_OFF[index]:-10m}" false)"
-            while true; do
-                max_off_duration="$(prompt_duration 'Maximum off time?' "${EDIT_MAX_OFF[index]:-${off_duration}}" false)"
-                off_seconds="$(parse_duration "$off_duration")"
-                max_off_seconds="$(parse_duration "$max_off_duration")"
-                if ((max_off_seconds < off_seconds)); then
-                    prompt_log "Maximum off time must be at least the preferred off time."
-                    continue
-                fi
-                break
-            done
-        else
-            schedule="$(prompt_schedule_type "${EDIT_SCHEDULE[index]:-daily}")"
-            day=""
-            case "$schedule" in
-                weekly) day="$(prompt_weekday "${EDIT_DAY[index]:-Monday}")" ;;
-                monthly) day="$(prompt_month_day "${EDIT_DAY[index]:-1}")" ;;
-            esac
-            prompt_primary_times "$service_type" start_time end_time \
-                "${EDIT_START[index]:-08:00}" "${EDIT_END[index]:-09:00}"
-        fi
-
-        dependencies="$(prompt_dependencies "$unit" "${EDIT_DEPENDENCIES[index]}")"
-        dep_start="0"
-        dep_stop="0"
-        if [[ -n "$dependencies" ]]; then
-            dep_start="$(prompt_duration 'How long before the primary should dependencies start?' "${EDIT_DEP_START[index]:-0}" false)"
-            dep_stop="$(prompt_duration 'Delay before stopping dependencies?' "${EDIT_DEP_STOP[index]:-0}" false)"
-        fi
-
-        if [[ "$service_type" == "interval" ]]; then
-            append_interval_config "$output_file" "$unit" "$run_duration" "$off_duration" \
-                "$max_off_duration" "$dependencies" "$dep_start" "$dep_stop"
-        else
-            append_timed_config "$output_file" "$unit" "$schedule" "$day" "$start_time" \
-                "$end_time" "$dependencies" "$dep_start" "$dep_stop"
-        fi
-
-        WIZARD_PRIMARY_UNITS["$unit"]=1
+    log "Press Enter to keep the value in brackets."
+    for index in "${!EDIT_KIND[@]}"; do
+        prompt_log "Service $((index + 1)) of ${#EDIT_KIND[@]}: ${EDIT_UNIT[index]}"
+        prompt_entry "$index"
     done
+
+    # Replacing from the bottom keeps captured line numbers valid and
+    # preserves user comments, exports and stage declarations.
+    block=$(mktemp)
+    TEMP_FILES+=("$block")
+    for ((index=${#EDIT_KIND[@]}-1; index>=0; index--)); do
+        : > "$block"
+        render_change update "$index" "${EDIT_UNIT[index]}" "$block"
+        replace_declaration "$index" "$block" "$output_file" "$output_file"
+    done
+}
+
+preview_wizard() {
+    local id
+    local -a expected=("${EDIT_UNIT[@]}")
+    reload_proposal "$SELECTED_CONFIG"
+    [[ "${expected[*]}" == "${EDIT_UNIT[*]}" ]] || fail "cannot safely edit this dynamic configuration"
+    for id in "${CHANGED_STAGES[@]}"; do
+        write_stage "$SELECTED_CONFIG" "$id" "${NEW_STAGE_NAME[$id]}"
+    done
+    "$COMMAND" --config "$SELECTED_CONFIG" --check >/dev/null || fail "proposed schedule is invalid"
+    log "Schedule preview"
+    print_stages 0
+    print_entries 0
+    if [[ -e $INSTALLED_CONFIG ]] && cmp -s "$SELECTED_CONFIG" "$INSTALLED_CONFIG"; then
+        log "Schedule unchanged."
+        exit 0
+    fi
+    if ! prompt_yes_no 'Save this schedule?' y; then
+        log "Cancelled. No schedule saved or service restarted."
+        exit 0
+    fi
 }
 
 write_configuration() {
@@ -856,13 +959,13 @@ apply_configuration() {
 main() {
     if [[ ${1:-} == --command ]]; then
         shift
-        source "${BASH_SOURCE[0]%/*}/commands"
         manage_schedule "$@"
     else
         parse_manager_arguments "$@"
         ensure_not_root
         lock_configuration
         select_configuration
+        if [[ -z $SUPPLIED_CONFIG && $CONFIG_CHANGED == 1 ]]; then preview_wizard; fi
         apply_configuration
     fi
 }

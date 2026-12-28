@@ -221,6 +221,39 @@ as_user timeout 30 octoserat --cycles 2
 expected=$'start-helper\nstart-first\nstop-first\nstop-helper\nstart-second\nstop-second'
 [[ $(cat "$home/events") == "$expected" ]] || die "unexpected service rotation: $(cat "$home/events")"
 
+# Exercise the installed coordinator and real systemd user manager. The
+# shorter run must finish while the longer one still owns the shared helper.
+write_schedule <<'CONFIG'
+octoserat_stage --id B --name "Background jobs"
+octoserat_service --unit first.service --run 2s --off 10s --dependencies helper.service
+octoserat_service --unit second.service --run 5s --off 7s --stage B --dependencies helper.service --sync-with first.service
+CONFIG
+configure
+as_user octoserat stage list --json | jq -e '.[1].id == "B" and .[1].name == "Background jobs"' >/dev/null
+as_user truncate -s0 "$home/events"
+as_user timeout 25 octoserat --once
+mapfile -t overlap < "$home/events"
+[[ ${#overlap[@]} == 6 && ${overlap[0]} == start-helper && ${overlap[5]} == stop-helper ]] ||
+    die "shared helper did not enclose both runs: ${overlap[*]}"
+[[ $(printf '%s\n' "${overlap[1]}" "${overlap[2]}" | sort) == $'start-first\nstart-second' ]] ||
+    die "linked services did not overlap: ${overlap[*]}"
+[[ ${overlap[3]} == stop-first && ${overlap[4]} == stop-second ]] || die "unexpected stop order: ${overlap[*]}"
+
+# A service stop must also clean up all active stages and their shared helper.
+as_user truncate -s0 "$home/events"
+ctl start "$unit"
+for ((i=0; i<80; i++)); do
+    if ctl is-active --quiet first.service && ctl is-active --quiet second.service; then break; fi
+    sleep 0.1
+done
+ctl is-active --quiet first.service
+ctl is-active --quiet second.service
+ctl stop "$unit"
+for name in first second helper; do
+    [[ $(ctl is-active "$name.service" || :) == inactive ]] || die "$name left running on shutdown"
+done
+[[ $(tail -1 "$home/events") == stop-helper ]] || die "shutdown failed to stop the helper last"
+
 apt-get -qy purge octoserat
 cmp "$home/project.conf" "$config"
 
@@ -276,6 +309,7 @@ as_user octoserat --check
 ctl is-enabled --quiet "$unit"
 ctl is-active --quiet "$unit"
 ctl is-active --quiet clock.service
+as_user octoserat list --json | jq -e 'length == 2 and all(.[]; .stage == "A")' >/dev/null
 [[ $(ctl show -P MainPID "$unit") == "$scheduler_pid" ]] || die "upgrade restarted the scheduler"
 [[ $(ctl show -P InvocationID clock.service) == "$clock_invocation" ]] || die "upgrade restarted the managed unit"
 [[ $(cat "$home/events") == start-clock ]] || die "upgrading interrupted the active window"

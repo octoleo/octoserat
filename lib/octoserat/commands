@@ -8,28 +8,43 @@ Usage: octoserat add --unit NAME.service [timing and dependency options]
        octoserat {disable|enable|remove} --unit NAME.service
        octoserat list [--json]
        octoserat show --unit NAME.service [--json]
+       octoserat stage list [--json]
+       octoserat stage add [--name NAME] [--dry-run]
+       octoserat stage rename --id ID --name NAME [--dry-run]
 
 Interval:    --run DURATION --off DURATION [--max-off DURATION]
 Fixed time:  --schedule daily|weekly|monthly [--day DAY] --start TIME --end TIME
 Trigger:     [--schedule daily|weekly|monthly] [--day DAY] --trigger TIME
 Triggers default to daily on add. Update a fixed window with --trigger,
 or supply both --start and --end to change a trigger into a window.
-Options:     --dependencies "a.service b.service" [--dependency-startup DURATION]
+Options:     [--stage ID] [--sync-with OTHER.service]
+             --dependencies "a.service b.service" [--dependency-startup DURATION]
              [--dependency-shutdown DURATION]
 Use local HH:MM or HH:MM:SS and whole seconds or s/m/h/d durations.
 Use --dependencies - to clear helpers and their delays.
+Stage A is the default. Use update --stage to move a service.
+Use update --sync-with - to remove its link or stage rename --name - to clear a name.
 Use --dry-run on changes to preview without saving or restarting.
 Changes restart an active scheduler. An inactive scheduler stays inactive.
 HELP
 }
 
-# The scheduler has already validated all scalar fields against its restricted
-# alphabets. Dependencies are separate service names in JSON, never shell text.
+# Only stage names allow quotes and backslashes. Control characters are
+# rejected by the stage registry before any JSON is emitted.
+json_stage_name() {
+    local name=${1//\\/\\\\}
+    printf '"%s"' "${name//\"/\\\"}"
+}
+
 print_entry() {
     local i=$1 json=$2 state=enabled enabled=true sep='' dependency
+    local stage=${EDIT_STAGE[i]} sync=${EDIT_SYNC[i]}
     if ((EDIT_DISABLED[i])); then state=disabled; enabled=false; fi
     if ((json)); then
         printf '{"unit":"%s","enabled":%s,"kind":"%s",' "${EDIT_UNIT[i]}" "$enabled" "${EDIT_KIND[i]}"
+        printf '"stage":"%s","sync_with":"%s","stage_name":' "$stage" "$sync"
+        json_stage_name "${STAGE_NAME[$stage]}"
+        printf ','
         if [[ ${EDIT_KIND[i]} == interval ]]; then
             printf '"run":"%s","off":"%s","max_off":"%s",' "${EDIT_RUN[i]}" "${EDIT_OFF[i]}" "${EDIT_MAX_OFF[i]}"
         else
@@ -49,6 +64,8 @@ print_entry() {
         printf ']}'
     else
         printf '%-9s %-34s ' "$state" "${EDIT_UNIT[i]}"
+        printf 'stage=%s%s ' "$stage" "${STAGE_NAME[$stage]:+ (${STAGE_NAME[$stage]})}"
+        if [[ -n $sync ]]; then printf 'sync-with=%s ' "$sync"; fi
         if [[ ${EDIT_KIND[i]} == interval ]]; then
             printf 'interval run=%s off=%s max-off=%s' "${EDIT_RUN[i]}" "${EDIT_OFF[i]}" "${EDIT_MAX_OFF[i]}"
         else
@@ -81,9 +98,9 @@ print_entries() {
 # where it found the first argument, which can follow a continued command.
 # Preserve comments, whitespace and custom Bash around the chosen block.
 replace_declaration() {
-    local idx=$1 replacement=$2 output=$3 i first last line
+    local idx=$1 replacement=$2 output=$3 source_file=${4:-$INSTALLED_CONFIG} i first last line
     local -a source_lines=()
-    mapfile source_lines < "$INSTALLED_CONFIG"
+    mapfile source_lines < "$source_file"
     first=$((EDIT_LINE[idx] - 1))
     last=$first
     while ((first > 0)) && [[ ${source_lines[first-1]} == *$'\\\n' ]]; do ((first -= 1)) || :; done
@@ -121,7 +138,10 @@ render_change() {
     local action=$1 idx=$2 unit=$3 output=$4
     local kind=interval declaration_prefix='' deps='' startup=0 shutdown=0
     local run='' off='' max_off='' schedule='' day='' start='' end=''
+    local stage=A sync=''
     if [[ $action != add ]]; then
+        stage=${EDIT_STAGE[idx]}
+        sync=${EDIT_SYNC[idx]}
         kind=${EDIT_KIND[idx]}
         run=${EDIT_RUN[idx]}
         off=${EDIT_OFF[idx]}
@@ -142,6 +162,9 @@ render_change() {
         disable) declaration_prefix='octoserat_disabled ' ;;
         enable) declaration_prefix='' ;;
     esac
+    stage=${opts[stage]-$stage}
+    sync=${opts[sync-with]-$sync}
+    if [[ $sync == - && $action == update ]]; then sync=''; fi
     deps=${opts[dependencies]-$deps}
     if [[ $deps == '-' ]]; then deps=''; startup=0; shutdown=0; fi
     startup=${opts[dependency-startup]-$startup}
@@ -159,7 +182,7 @@ render_change() {
         off=${opts[off]-$off}
         max_off=${opts[max-off]-${max_off:-$off}}
         [[ -n $run && -n $off ]] || fail "interval services require --run and --off"
-        append_interval_config "$output" "$unit" "$run" "$off" "$max_off" "$deps" "$startup" "$shutdown"
+        append_interval_config "$output" "$unit" "$run" "$off" "$max_off" "$deps" "$startup" "$shutdown" "$stage" "$sync"
     else
         [[ -z ${opts[run]+x}${opts[off]+x}${opts[max-off]+x} ]] || fail "cannot mix timing modes"
         schedule=${opts[schedule]-$schedule}
@@ -177,21 +200,158 @@ render_change() {
             end=${opts[end]-$end}
             [[ -n $start && -n $end ]] || fail "use --trigger or supply both --start and --end"
         fi
-        append_timed_config "$output" "$unit" "$schedule" "$day" "$start" "$end" "$deps" "$startup" "$shutdown"
+        append_timed_config "$output" "$unit" "$schedule" "$day" "$start" "$end" "$deps" "$startup" "$shutdown" "$stage" "$sync"
     fi
+}
+
+print_stages() {
+    local json=$1 id i sep='' comma
+    if ((json)); then printf '['; fi
+    for id in "${STAGE_IDS[@]}"; do
+        if ((json)); then
+            printf '%s{"id":"%s","name":' "$sep" "$id"
+            json_stage_name "${STAGE_NAME[$id]}"
+            printf ',"units":['
+            sep=','
+        else
+            printf 'Stage %s%s' "$id" "${STAGE_NAME[$id]:+ (${STAGE_NAME[$id]})}"
+        fi
+        comma=''
+        for i in "${!EDIT_UNIT[@]}"; do
+            [[ ${EDIT_STAGE[i]} == "$id" ]] || continue
+            if ((json)); then
+                printf '%s"%s"' "$comma" "${EDIT_UNIT[i]}"
+                comma=','
+            else
+                printf '  %s' "${EDIT_UNIT[i]}"
+                if ((EDIT_DISABLED[i])); then printf ' (disabled)'; fi
+            fi
+        done
+        if ((json)); then printf ']}'; else printf '\n'; fi
+    done
+    if ((json)); then printf ']\n'; fi
+}
+
+stage_declaration() {
+    printf 'octoserat_stage --id %s' "$1"
+    if [[ -n $2 ]]; then printf ' --name %q' "$2"; fi
+}
+
+# Only replace a known, literal stage declaration. Adding a label to an
+# implicit stage needs no rewriting of any of its service declarations.
+write_stage() {
+    local file=$1 id=$2 name=$3 old line index
+    local -a lines=()
+    validate_stage_id "$id" || fail "invalid stage ID: $id"
+    [[ ! $name =~ [[:cntrl:]] ]] || fail "control characters in stage name"
+    if [[ -v 'EDIT_STAGE_LINE[$id]' ]]; then
+        mapfile lines < "$file"
+        index=$((EDIT_STAGE_LINE[$id] - 1))
+        line=${lines[index]%$'\n'}
+        old=$(stage_declaration "$id" "${STAGE_NAME[$id]}")
+        local simple="^[[:blank:]]*octoserat_stage[[:blank:]]+[-A-Za-z0-9_@.:+ \"'\\\\[:blank:]]+$"
+        [[ $line == "$old" || $line =~ $simple ]] ||
+            fail "edit this dynamic or annotated stage declaration in its source file"
+        [[ ( $index == 0 || ${lines[index-1]} != *$'\\\n' ) && ${lines[index]} != *$'\\\n' ]] ||
+            fail "edit this continued stage declaration in its source file"
+        lines[index]="$(stage_declaration "$id" "$name")"$'\n'
+        printf '%s' "${lines[@]}" > "$file"
+    else
+        if [[ -s $file ]]; then printf '\n' >> "$file"; fi
+        stage_declaration "$id" "$name" >> "$file"
+        printf '\n' >> "$file"
+    fi
+    # Ensure a return, loop or conditional in a custom file cannot silently
+    # swallow a new declaration or remove any existing service.
+    local -a expected=("${EDIT_UNIT[@]}")
+    load_edit_entries "$file"
+    [[ ${STAGE_EXPLICIT[$id]:-0} == 1 && ${STAGE_NAME[$id]} == "$name" &&
+       "${expected[*]}" == "${EDIT_UNIT[*]}" ]] || fail "cannot safely change this stage"
+}
+
+# A stage inferred from a service must survive moving or removing its last
+# member. Keep its identifier reserved for future assignments.
+reload_proposal() {
+    local file=$1 id
+    local -a previous=("${STAGE_IDS[@]}")
+    bash -n -- "$file" || fail "proposed schedule has invalid syntax"
+    load_edit_entries "$file"
+    for id in "${previous[@]}"; do
+        if [[ ! -v 'STAGE_NAME[$id]' && ! -v 'NEW_STAGE_NAME[$id]' ]]; then
+            write_stage "$file" "$id" ''
+        fi
+    done
+}
+
+manage_stages() {
+    local action=${1:-list} id='' name='' named=0 json=0 dry=0 tmp
+    if (($#)); then shift; fi
+    case $action in
+        -h|--help) command_help; return ;;
+        add|rename|list) ;;
+        *) fail "use stage list, add or rename" ;;
+    esac
+    while (($#)); do
+        case "$1" in
+            --help|-h) command_help; return ;;
+            --json) [[ $action == list ]] || fail "--json requires stage list"; json=1; shift ;;
+            --dry-run) [[ $action != list ]] || fail "--dry-run requires a change"; dry=1; shift ;;
+            --id)
+                [[ $action == rename && -z $id ]] || fail "only stage rename takes one --id"
+                validate_stage_id "${2:-}" || fail "use --id A, B, ... Z, AA, ..."
+                id=$2
+                shift 2 ;;
+            --name)
+                [[ $action != list && $named == 0 && $# -ge 2 && $2 != --* ]] || fail "expected one stage name"
+                name=$2
+                if [[ $name == - ]]; then name=''; fi
+                named=1
+                shift 2 ;;
+            *) fail "unknown stage option: $1" ;;
+        esac
+    done
+    ensure_not_root
+    if [[ $action != list && $dry == 0 ]]; then lock_configuration; fi
+    if [[ -e $INSTALLED_CONFIG ]]; then
+        "$COMMAND" --config "$INSTALLED_CONFIG" --check >/dev/null || fail "existing configuration is invalid"
+        load_edit_entries "$INSTALLED_CONFIG"
+    fi
+    case $action in
+        list) print_stages "$json"; return ;;
+        add) id=$(next_stage_id) ;;
+        rename)
+            [[ -n $id && $named == 1 ]] || fail "stage rename requires --id and --name"
+            [[ -v 'STAGE_NAME[$id]' ]] || fail "unknown stage: $id"
+            if [[ ${STAGE_NAME[$id]} == "$name" ]]; then log "Schedule unchanged."; return; fi ;;
+    esac
+    tmp=$(mktemp)
+    TEMP_FILES+=("$tmp")
+    if [[ -e $INSTALLED_CONFIG ]]; then cp -- "$INSTALLED_CONFIG" "$tmp"; fi
+    write_stage "$tmp" "$id" "$name"
+    if ((dry)); then
+        "$COMMAND" --config "$tmp" --check >/dev/null || fail "proposed schedule is invalid"
+        print_stages 0
+        log "Preview: $action stage $id. No schedule saved and no service restarted."
+        return
+    fi
+    SELECTED_CONFIG=$tmp
+    CONFIG_CHANGED=1
+    apply_configuration
+    log "Stage $id${name:+ ($name)} saved."
 }
 
 manage_schedule() {
     local action=$1 unit='' key i index=-1 json=0 dry=0 change=1 tmp block before
     local -A opts=()
     shift
+    if [[ $action == stage ]]; then manage_stages "$@"; return; fi
     case "$action" in list|show) change=0 ;; esac
     while (($#)); do
         case "$1" in
             --help|-h) command_help; return 0 ;;
             --json) ((change == 0)) || fail "--json requires list or show"; json=1; shift ;;
             --dry-run) ((change)) || fail "--dry-run requires a change"; dry=1; shift ;;
-            --unit|--schedule|--day|--trigger|--start|--end|--run|--off|--max-off|--dependencies|--dependency-startup|--dependency-shutdown)
+            --unit|--stage|--sync-with|--schedule|--day|--trigger|--start|--end|--run|--off|--max-off|--dependencies|--dependency-startup|--dependency-shutdown)
                 key=${1#--}
                 [[ -n ${2:-} && $2 != --* ]] || fail "$1 needs a value"
                 [[ $action == add || $action == update || $key == unit ]] || fail "$action does not take $1"
@@ -268,8 +428,7 @@ manage_schedule() {
         add) expected+=("$unit") ;;
         remove) unset 'expected[index]' ;;
     esac
-    bash -n -- "$tmp" || fail "proposed schedule has invalid syntax"
-    load_edit_entries "$tmp"
+    reload_proposal "$tmp"
     [[ "${expected[*]}" == "${EDIT_UNIT[*]}" ]] || fail "cannot safely edit this dynamic configuration"
     if ((dry)); then
         "$COMMAND" --config "$tmp" --check || fail "proposed schedule is invalid"

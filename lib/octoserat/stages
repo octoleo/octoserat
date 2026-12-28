@@ -1,0 +1,72 @@
+# Shared stage registry for the scheduler, wizard and direct commands.
+# An ID may first appear in a service. An explicit declaration can supply a
+# display name later, without affecting either identity or declaration order.
+declare -a STAGE_IDS=(A)
+declare -A STAGE_NAME=([A]='')
+declare -A STAGE_EXPLICIT=()
+
+reset_stages() {
+    STAGE_IDS=(A)
+    STAGE_NAME=([A]='')
+    STAGE_EXPLICIT=()
+}
+
+validate_stage_id() {
+    local LC_ALL=C
+    [[ $1 =~ ^[A-Z]+$ ]]
+}
+
+register_stage() {
+    local id=$1
+    validate_stage_id "$id" || {
+        config_error "invalid stage ID '$id' (use A through Z, AA, AB, ...)"
+        return 1
+    }
+    if [[ -z ${STAGE_NAME[$id]+x} ]]; then
+        STAGE_IDS+=("$id")
+        STAGE_NAME[$id]=''
+    fi
+}
+
+octoserat_stage() {
+    local id='' name='' has_name=0
+    while (($#)); do
+        (($# >= 2)) || { config_error "missing value after $1"; return 1; }
+        case "$1" in
+            --id)
+                [[ -z $id && -n $2 ]] || { config_error "expected one stage ID"; return 1; }
+                id=$2 ;;
+            --name)
+                ((has_name == 0)) || { config_error "duplicate stage name option"; return 1; }
+                name=$2
+                has_name=1 ;;
+            *) config_error "unknown octoserat_stage option: $1"; return 1 ;;
+        esac
+        shift 2
+    done
+    [[ ! $name =~ [[:cntrl:]] ]] || { config_error "control characters in stage name"; return 1; }
+    register_stage "$id" || return 1
+    [[ -z ${STAGE_EXPLICIT[$id]+x} ]] || { config_error "duplicate stage declaration: $id"; return 1; }
+    STAGE_EXPLICIT[$id]=1
+    STAGE_NAME[$id]=$name
+}
+
+# Advance the highest ID as letters, so even a long ID never overflows a number.
+next_stage_id() {
+    local LC_ALL=C id highest=A suffix='' alphabet=ABCDEFGHIJKLMNOPQRSTUVWXYZ
+    for id in "${STAGE_IDS[@]}"; do
+        if ((${#id} > ${#highest})) || { ((${#id} == ${#highest})) && [[ $id > $highest ]]; }; then
+            highest=$id
+        fi
+    done
+    while [[ $highest == *Z ]]; do
+        suffix+=A
+        highest=${highest%Z}
+    done
+    if [[ -n $highest ]]; then
+        alphabet=${alphabet#*"${highest: -1}"}
+        printf '%s%s%s\n' "${highest%?}" "${alphabet:0:1}" "$suffix"
+    else
+        printf 'A%s\n' "$suffix"
+    fi
+}
